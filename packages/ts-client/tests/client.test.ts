@@ -136,4 +136,86 @@ describe("DocPuzzleClient", () => {
       expect(calls).toBe(1); // Must NOT retry on deterministic schema error
     }
   });
+
+  it("streams batch items and summary via extractBatch SSE", async () => {
+    const fetchMock: typeof fetch = async (input) => {
+      expect(String(input)).toBe("http://127.0.0.1:8080/v1/extract/batch");
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'event: batch_item\ndata: {"index":0,"filename":"a.pdf","job_id":"j1","status":"COMPLETED","payload":{"iban":"CH44"},"confidence":1}\n\n',
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              'event: batch_item\ndata: {"index":1,"filename":"b.pdf","job_id":"j2","status":"FAILED","error_code":"QR_NOT_FOUND","error_message":"Missing","retryable":false}\n\n',
+            ),
+          );
+          controller.enqueue(
+            encoder.encode(
+              'event: batch_summary\ndata: {"total":2,"succeeded":1,"failed":1,"duration_ms":42.5}\n\n',
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    };
+
+    const client = new DocPuzzleClient({
+      baseUrl: "http://127.0.0.1:8080",
+      token: "tok",
+      fetchImpl: fetchMock,
+    });
+
+    const streamed: string[] = [];
+    const { items, summary } = await client.extractBatch<{ iban: string }>({
+      files: [
+        { file: new Blob(["a"]), filename: "a.pdf" },
+        { file: new Blob(["b"]), filename: "b.pdf" },
+      ],
+      blockName: "swiss_qr_v1",
+      onItem: (it) => streamed.push(`${it.filename}:${it.status}`),
+    });
+
+    expect(streamed).toEqual(["a.pdf:COMPLETED", "b.pdf:FAILED"]);
+    expect(items).toHaveLength(2);
+    expect(summary).toEqual({ total: 2, succeeded: 1, failed: 1, duration_ms: 42.5 });
+  });
+
+  it("calls /v1/extract/local via extractLocal", async () => {
+    const fetchMock: typeof fetch = async (input, init) => {
+      expect(String(input)).toBe("http://127.0.0.1:8080/v1/extract/local");
+      expect(JSON.parse(String(init?.body))).toEqual({
+        block_name: "swiss_qr_v1",
+        file_path: "/allowed/bill.pdf",
+      });
+      return new Response(
+        JSON.stringify({
+          job_id: "j-loc",
+          block_name: "swiss_qr_v1",
+          sha256: "abc",
+          mime: "application/pdf",
+          payload: { iban: "CH44" },
+          confidence: 1,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    };
+
+    const client = new DocPuzzleClient({
+      baseUrl: "http://127.0.0.1:8080",
+      token: "tok",
+      fetchImpl: fetchMock,
+    });
+
+    const res = await client.extractLocal<{ iban: string }>({
+      filePath: "/allowed/bill.pdf",
+      blockName: "swiss_qr_v1",
+    });
+    expect(res.job_id).toBe("j-loc");
+    expect(res.payload.iban).toBe("CH44");
+  });
 });

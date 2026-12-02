@@ -15,10 +15,11 @@ import (
 )
 
 type ActiveWorker struct {
-	Client pb.ExtractionBlockServiceClient
-	Conn   *grpc.ClientConn
-	Epoch  uint64
-	Port   int
+	Client   pb.ExtractionBlockServiceClient
+	Conn     *grpc.ClientConn
+	Epoch    uint64
+	Port     int
+	Endpoint string
 }
 
 type WorkerSlot struct {
@@ -45,6 +46,8 @@ type BlockDescriptor struct {
 	Replicas         int             `json:"replicas"`
 	HealthyReplicas  int             `json:"healthy_replicas"`
 	NeedsText        bool            `json:"needs_text"`
+	Startup          string          `json:"startup"` // "eager" | "lazy"
+	State            string          `json:"state"`   // "RUNNING" | "SLEEPING" | "DEGRADED"
 	Healthy          bool            `json:"healthy"`
 	OutputJSONSchema json.RawMessage `json:"output_json_schema"`
 }
@@ -53,6 +56,9 @@ type BlockEntry struct {
 	mu         sync.RWMutex
 	descriptor BlockDescriptor
 	slots      []*WorkerSlot
+	sleeping   atomic.Bool
+	inFlight   atomic.Int64
+	lastUsed   atomic.Int64
 	nextIdx    atomic.Uint64
 	notifyCh   chan struct{}
 }
@@ -91,10 +97,51 @@ func (e *BlockEntry) SupportsMime(mime string) bool {
 	return slices.Contains(e.descriptor.SupportedMimes, mime)
 }
 
+func (e *BlockEntry) IsSleeping() bool {
+	return e.sleeping.Load()
+}
+
+func (e *BlockEntry) MarkUsed() {
+	e.lastUsed.Store(time.Now().UnixNano())
+}
+
+func (e *BlockEntry) LastUsed() time.Time {
+	ns := e.lastUsed.Load()
+	if ns == 0 {
+		return time.Time{}
+	}
+	return time.Unix(0, ns)
+}
+
+func (e *BlockEntry) BeginInFlight() {
+	e.inFlight.Add(1)
+	e.MarkUsed()
+}
+
+func (e *BlockEntry) EndInFlight() {
+	e.inFlight.Add(-1)
+	e.MarkUsed()
+}
+
+func (e *BlockEntry) InFlight() int64 {
+	return e.inFlight.Load()
+}
+
 func (e *BlockEntry) Descriptor() BlockDescriptor {
 	e.mu.RLock()
 	defer e.mu.RUnlock()
 	d := e.descriptor
+	if d.Startup == "" {
+		d.Startup = "eager"
+	}
+	if e.sleeping.Load() {
+		d.Replicas = 0
+		d.HealthyReplicas = 0
+		d.State = "SLEEPING"
+		d.Healthy = true // Sleeping lazy blocks are ready to wake on demand
+		return d
+	}
+
 	healthyCount := 0
 	for _, s := range e.slots {
 		if s.healthy.Load() {
@@ -104,6 +151,11 @@ func (e *BlockEntry) Descriptor() BlockDescriptor {
 	d.Replicas = len(e.slots)
 	d.HealthyReplicas = healthyCount
 	d.Healthy = healthyCount > 0
+	if healthyCount > 0 {
+		d.State = "RUNNING"
+	} else {
+		d.State = "DEGRADED"
+	}
 	return d
 }
 
@@ -117,7 +169,6 @@ func (e *BlockEntry) AcquireSlot(ctx context.Context) (*WorkerSlot, func(), erro
 
 		if n > 0 {
 			start := int(e.nextIdx.Add(1)-1) % n
-			// First pass: prefer healthy replicas with an immediately available concurrency slot
 			for i := 0; i < n; i++ {
 				slot := slots[(start+i)%n]
 				if !slot.healthy.Load() || slot.active.Load() == nil {
@@ -129,7 +180,6 @@ func (e *BlockEntry) AcquireSlot(ctx context.Context) (*WorkerSlot, func(), erro
 				default:
 				}
 			}
-			// Second pass: if no healthy replica was free, allow any active replica (e.g. during transient probe)
 			for i := 0; i < n; i++ {
 				slot := slots[(start+i)%n]
 				if slot.active.Load() == nil {
@@ -176,10 +226,11 @@ type Registry struct {
 }
 
 type ActiveIngest struct {
-	Client pb.IngestServiceClient
-	Conn   *grpc.ClientConn
-	Epoch  uint64
-	Port   int
+	Client   pb.IngestServiceClient
+	Conn     *grpc.ClientConn
+	Epoch    uint64
+	Port     int
+	Endpoint string
 }
 
 func New() *Registry {
@@ -189,16 +240,21 @@ func New() *Registry {
 }
 
 func (r *Registry) SetIngest(client pb.IngestServiceClient, conn *grpc.ClientConn, port int) uint64 {
+	return r.SetIngestEndpoint(client, conn, port, "")
+}
+
+func (r *Registry) SetIngestEndpoint(client pb.IngestServiceClient, conn *grpc.ClientConn, port int, endpoint string) uint64 {
 	prev := r.ingest.Load()
 	var nextEpoch uint64 = 1
 	if prev != nil {
 		nextEpoch = prev.Epoch + 1
 	}
 	r.ingest.Store(&ActiveIngest{
-		Client: client,
-		Conn:   conn,
-		Epoch:  nextEpoch,
-		Port:   port,
+		Client:   client,
+		Conn:     conn,
+		Epoch:    nextEpoch,
+		Port:     port,
+		Endpoint: endpoint,
 	})
 	return nextEpoch
 }
@@ -207,16 +263,64 @@ func (r *Registry) Ingest() *ActiveIngest {
 	return r.ingest.Load()
 }
 
-// UpsertBlock registers or updates replica 0 of a block (convenience wrapper).
+// RegisterLazyBlock registers a lazy block's static metadata and JSON Schema without spawning any worker process.
+func (r *Registry) RegisterLazyBlock(desc BlockDescriptor) *BlockEntry {
+	if desc.MaxConcurrency <= 0 {
+		desc.MaxConcurrency = 1
+	}
+	desc.Startup = "lazy"
+	desc.State = "SLEEPING"
+	desc.Healthy = true
+
+	r.mu.Lock()
+	entry, exists := r.blocks[desc.Name]
+	if !exists {
+		entry = &BlockEntry{
+			descriptor: desc,
+			notifyCh:   make(chan struct{}, 1),
+		}
+		r.blocks[desc.Name] = entry
+	} else {
+		entry.mu.Lock()
+		entry.descriptor = desc
+		entry.slots = nil
+		entry.mu.Unlock()
+	}
+	r.mu.Unlock()
+
+	entry.sleeping.Store(true)
+	return entry
+}
+
+// MarkSleeping transitions a lazy block back to SLEEPING after its idle replicas are stopped.
+func (r *Registry) MarkSleeping(name string) {
+	r.mu.RLock()
+	entry := r.blocks[name]
+	r.mu.RUnlock()
+	if entry == nil {
+		return
+	}
+	entry.mu.Lock()
+	entry.slots = nil
+	entry.mu.Unlock()
+	entry.sleeping.Store(true)
+}
+
 func (r *Registry) UpsertBlock(desc BlockDescriptor, client pb.ExtractionBlockServiceClient, conn *grpc.ClientConn, port int) *BlockEntry {
 	entry, _ := r.UpsertReplica(desc, 0, client, conn, port)
 	return entry
 }
 
-// UpsertReplica registers or atomically swaps a specific replica in the block's worker pool.
 func (r *Registry) UpsertReplica(desc BlockDescriptor, replicaID int, client pb.ExtractionBlockServiceClient, conn *grpc.ClientConn, port int) (*BlockEntry, uint64) {
+	return r.UpsertReplicaEndpoint(desc, replicaID, client, conn, port, "")
+}
+
+func (r *Registry) UpsertReplicaEndpoint(desc BlockDescriptor, replicaID int, client pb.ExtractionBlockServiceClient, conn *grpc.ClientConn, port int, endpoint string) (*BlockEntry, uint64) {
 	if desc.MaxConcurrency <= 0 {
 		desc.MaxConcurrency = 1
+	}
+	if desc.Startup == "" {
+		desc.Startup = "eager"
 	}
 	if replicaID < 0 {
 		replicaID = 0
@@ -234,6 +338,9 @@ func (r *Registry) UpsertReplica(desc BlockDescriptor, replicaID int, client pb.
 	r.mu.Unlock()
 
 	entry.mu.Lock()
+	if entry.descriptor.Startup == "lazy" {
+		desc.Startup = "lazy"
+	}
 	entry.descriptor = desc
 	var slot *WorkerSlot
 	for _, s := range entry.slots {
@@ -257,12 +364,15 @@ func (r *Registry) UpsertReplica(desc BlockDescriptor, replicaID int, client pb.
 		nextEpoch = prev.Epoch + 1
 	}
 	slot.active.Store(&ActiveWorker{
-		Client: client,
-		Conn:   conn,
-		Epoch:  nextEpoch,
-		Port:   port,
+		Client:   client,
+		Conn:     conn,
+		Epoch:    nextEpoch,
+		Port:     port,
+		Endpoint: endpoint,
 	})
 	slot.healthy.Store(true)
+	entry.sleeping.Store(false)
+	entry.MarkUsed()
 	entry.signalAvailable()
 	return entry, nextEpoch
 }

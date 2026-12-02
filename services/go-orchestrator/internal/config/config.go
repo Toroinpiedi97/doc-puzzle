@@ -48,6 +48,10 @@ type Config struct {
 	CacheMaxEntries       int           `toml:"cache_max_entries"`
 	CacheMaxBytes         int           `toml:"cache_max_bytes"`
 	CacheTTL              time.Duration `toml:"cache_ttl"`
+	IPCTransport          string        `toml:"ipc_transport"` // "auto" | "uds" | "tcp"
+	AllowLocalRoots       []string      `toml:"allow_local_roots"`
+	MaxBatchSize          int           `toml:"max_batch_size"`
+	IdleCheckInterval     time.Duration `toml:"idle_check_interval"`
 	WatchStdin            bool          `toml:"watch_stdin"`
 	InternalToken         string        `toml:"-"`
 }
@@ -68,20 +72,23 @@ func Default() Config {
 			"http://localhost:3000",
 			"http://localhost:5173",
 		},
-		MaxUploadBytes:  25 * 1024 * 1024,
-		MaxPages:        100,
-		MaxPixels:       50_000_000,
-		MaxTextBytes:    512 * 1024,
-		MaxConcurrency:  4,
-		MaxQueueDepth:   32,
-		JobTimeout:      2 * time.Minute,
-		IngestTimeout:   10 * time.Second,
-		BlockTimeout:    45 * time.Second,
-		EventTTL:        30 * time.Minute,
-		QuarantineTTL:   15 * time.Minute,
-		CacheMaxEntries: 256,
-		CacheMaxBytes:   32 * 1024 * 1024,
-		CacheTTL:        5 * time.Minute,
+		MaxUploadBytes:    25 * 1024 * 1024,
+		MaxPages:          100,
+		MaxPixels:         50_000_000,
+		MaxTextBytes:      512 * 1024,
+		MaxConcurrency:    4,
+		MaxQueueDepth:     32,
+		JobTimeout:        2 * time.Minute,
+		IngestTimeout:     10 * time.Second,
+		BlockTimeout:      45 * time.Second,
+		EventTTL:          30 * time.Minute,
+		QuarantineTTL:     15 * time.Minute,
+		CacheMaxEntries:   256,
+		CacheMaxBytes:     32 * 1024 * 1024,
+		CacheTTL:          5 * time.Minute,
+		IPCTransport:      "auto",
+		MaxBatchSize:      20,
+		IdleCheckInterval: 15 * time.Second,
 	}
 }
 
@@ -97,6 +104,8 @@ func Load(args []string) (Config, error) {
 	var stagingDir string
 	var rustIngestBin string
 	var externalIngest string
+	var ipcTransport string
+	var allowLocalRoots string
 	var watchStdin bool
 
 	fs.StringVar(&configFile, "config", "", "Path to optional TOML config file")
@@ -107,6 +116,8 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&stagingDir, "staging-dir", "", "Base path for staging directory")
 	fs.StringVar(&rustIngestBin, "rust-ingest-bin", "", "Path to rust-ingest binary")
 	fs.StringVar(&externalIngest, "ingest-addr", "", "External rust-ingest gRPC address")
+	fs.StringVar(&ipcTransport, "ipc-transport", "", "Internal gRPC transport: auto | uds | tcp")
+	fs.StringVar(&allowLocalRoots, "allow-local-roots", "", "Comma-separated whitelisted dirs for sidecar /v1/extract/local")
 	fs.BoolVar(&watchStdin, "watch-stdin", false, "Exit cleanly when stdin reaches EOF (recommended for Tauri sidecar)")
 
 	if err := fs.Parse(args); err != nil {
@@ -217,6 +228,21 @@ func Load(args []string) (Config, error) {
 		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d >= 0 {
 			cfg.CacheTTL = d
 		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_IPC_TRANSPORT"); v != "" {
+		cfg.IPCTransport = strings.ToLower(strings.TrimSpace(v))
+	}
+	if ipcTransport != "" {
+		cfg.IPCTransport = strings.ToLower(strings.TrimSpace(ipcTransport))
+	}
+	if cfg.IPCTransport == "" {
+		cfg.IPCTransport = "auto"
+	}
+	if v := os.Getenv("DOC_PUZZLE_ALLOW_LOCAL_ROOTS"); v != "" {
+		cfg.AllowLocalRoots = splitCSV(v)
+	}
+	if allowLocalRoots != "" {
+		cfg.AllowLocalRoots = splitCSV(allowLocalRoots)
 	}
 
 	if v := os.Getenv("DOC_PUZZLE_MAX_UPLOAD_BYTES"); v != "" {

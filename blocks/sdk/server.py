@@ -172,9 +172,19 @@ def _start_stdin_eof_watchdog(server: grpc.Server) -> None:
     t.start()
 
 
+def parse_block_args() -> Any:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=0)
+    parser.add_argument("--uds", type=str, default="")
+    return parser.parse_args()
+
+
 def serve_block(
     block: BaseExtractionBlock[Any],
     port: int = 0,
+    uds_path: str = "",
     max_workers: int | None = None,
     max_concurrent_rpcs: int | None = None,
 ) -> None:
@@ -210,11 +220,32 @@ def serve_block(
         health_pb2.HealthCheckResponse.SERVING,
     )
 
-    bound_port = server.add_insecure_port(f"127.0.0.1:{port}")
-    if bound_port == 0:
-        raise RuntimeError(f"Impossibile fare bind su 127.0.0.1:{port}")
+    uds_clean = uds_path.strip()
+    bound_port = 0
+    transport = "tcp"
+    endpoint = ""
+    uds_file: Path | None = None
+
+    if uds_clean and os.name != "nt":
+        uds_file = Path(uds_clean)
+        uds_file.parent.mkdir(parents=True, exist_ok=True)
+        if uds_file.exists():
+            uds_file.unlink()
+        endpoint = f"unix://{uds_file}"
+        bound_uds = server.add_insecure_port(endpoint)
+        if bound_uds == 0:
+            raise RuntimeError(f"Impossibile fare bind UDS su {endpoint}")
+        transport = "uds"
+    else:
+        bound_port = server.add_insecure_port(f"127.0.0.1:{port}")
+        if bound_port == 0:
+            raise RuntimeError(f"Impossibile fare bind su 127.0.0.1:{port}")
+        endpoint = f"127.0.0.1:{bound_port}"
 
     server.start()
+    if uds_file is not None and uds_file.exists():
+        os.chmod(uds_file, 0o600)
+
     _start_stdin_eof_watchdog(server)
 
     if threading.current_thread() is threading.main_thread():
@@ -228,6 +259,8 @@ def serve_block(
         "puzzle_ready": True,
         "service": "block",
         "block": block.name,
+        "transport": transport,
+        "endpoint": endpoint,
         "port": bound_port,
         "pid": os.getpid(),
     }
@@ -235,9 +268,17 @@ def serve_block(
     sys.stdout.flush()
 
     logger.info(
-        "Blocco '%s' in ascolto su 127.0.0.1:%d (workers=%d)",
+        "Blocco '%s' in ascolto su %s (transport=%s, workers=%d)",
         block.name,
-        bound_port,
+        endpoint,
+        transport,
         effective_workers,
     )
-    server.wait_for_termination()
+    try:
+        server.wait_for_termination()
+    finally:
+        if uds_file is not None and uds_file.exists():
+            try:
+                uds_file.unlink()
+            except OSError:
+                pass

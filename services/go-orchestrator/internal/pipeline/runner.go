@@ -22,6 +22,10 @@ type Restarter interface {
 	RestartIngest(ctx context.Context, expectedEpoch uint64, stagingDir string) error
 }
 
+type Waker interface {
+	EnsureBlockAwake(ctx context.Context, name string) error
+}
+
 type StageTimings struct {
 	UploadMs    float64 `json:"upload_ms,omitempty"`
 	QueueWaitMs float64 `json:"queue_wait_ms"`
@@ -288,6 +292,26 @@ func (r *Runner) executeUncached(
 			Code:      "DOCUMENT_QUARANTINED",
 			Message:   "Documento in quarantena temporanea dopo crash ripetuti del worker",
 			Retryable: false,
+		}
+	}
+
+	// Track in-flight usage so the idle reaper never stops an active lazy block.
+	blockEntry.BeginInFlight()
+	defer blockEntry.EndInFlight()
+
+	// Wake lazy block on demand if currently SLEEPING
+	if blockEntry.IsSleeping() {
+		if waker, ok := r.restarter.(Waker); ok {
+			if wakeErr := waker.EnsureBlockAwake(execCtx, in.BlockName); wakeErr != nil {
+				return nil, &PipelineError{
+					Stage:     "wake",
+					Kind:      pb.ErrorKind_ERROR_KIND_TRANSIENT,
+					Code:      "BLOCK_WAKE_FAILED",
+					Message:   "Impossibile avviare il blocco on-demand",
+					Retryable: true,
+					Err:       wakeErr,
+				}
+			}
 		}
 	}
 

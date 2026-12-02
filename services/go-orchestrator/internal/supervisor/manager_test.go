@@ -105,4 +105,134 @@ func TestSupervisorStartsRealIngestAndBlockAndRecoversFromKill(t *testing.T) {
 	if !restarted {
 		t.Fatalf("expected %s to auto-restart after kill", key0)
 	}
+
+	// Verify UDS socket permissions (0600) on Unix for both Rust ingest and Python block
+	if sup.useUDS() {
+		ingest := reg.Ingest()
+		if ingest == nil || len(ingest.Endpoint) < 7 || ingest.Endpoint[:7] != "unix://" {
+			t.Fatalf("expected unix:// ingest endpoint, got %+v", ingest)
+		}
+		info, err := os.Stat(ingest.Endpoint[7:])
+		if err != nil {
+			t.Fatalf("stat ingest UDS socket: %v", err)
+		}
+		if info.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions on ingest UDS socket, got %o", info.Mode().Perm())
+		}
+
+		blk := entry.Active()
+		if blk == nil || len(blk.Endpoint) < 7 || blk.Endpoint[:7] != "unix://" {
+			t.Fatalf("expected unix:// block endpoint, got %+v", blk)
+		}
+		bInfo, err := os.Stat(blk.Endpoint[7:])
+		if err != nil {
+			t.Fatalf("stat block UDS socket: %v", err)
+		}
+		if bInfo.Mode().Perm() != 0o600 {
+			t.Fatalf("expected 0600 permissions on block UDS socket, got %o", bInfo.Mode().Perm())
+		}
+	}
+}
+
+func TestSupervisorLazyBlockWakeAndIdleReap(t *testing.T) {
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repoRoot: %v", err)
+	}
+	rustBin := filepath.Join(repoRoot, "services", "rust-ingest", "target", "release", "rust-ingest")
+	if _, err := os.Stat(rustBin); err != nil {
+		t.Skipf("rust-ingest binary not built: %v", err)
+	}
+	venvPy := filepath.Join(repoRoot, "blocks", ".venv", "bin", "python")
+	if _, err := os.Stat(venvPy); err != nil {
+		t.Skipf("blocks/.venv not present: %v", err)
+	}
+
+	// Build a temporary workspace containing a lazy swiss_qr block
+	workRoot := t.TempDir()
+	blocksRoot := filepath.Join(workRoot, "blocks")
+	lazyDir := filepath.Join(blocksRoot, "swiss_qr")
+	if err := os.MkdirAll(lazyDir, 0o755); err != nil {
+		t.Fatalf("mkdir lazyDir: %v", err)
+	}
+	// Symlink sdk, gen, .venv, and handler.py from repo blocks
+	for _, rel := range []string{"__init__.py", "sdk", "gen", ".venv"} {
+		if err := os.Symlink(filepath.Join(repoRoot, "blocks", rel), filepath.Join(blocksRoot, rel)); err != nil {
+			t.Fatalf("symlink %s: %v", rel, err)
+		}
+	}
+	for _, rel := range []string{"__init__.py", "handler.py"} {
+		if err := os.Symlink(filepath.Join(repoRoot, "blocks", "swiss_qr", rel), filepath.Join(lazyDir, rel)); err != nil {
+			t.Fatalf("symlink swiss_qr/%s: %v", rel, err)
+		}
+	}
+	manifest := `name = "swiss_qr_v1"
+entrypoint = "handler.py"
+max_concurrency = 1
+replicas = 1
+startup = "lazy"
+idle_ttl = "300ms"
+version = "1.0.0"
+needs_text = false
+mimes = ["application/pdf", "image/png"]
+`
+	if err := os.WriteFile(filepath.Join(lazyDir, "block.toml"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write lazy block.toml: %v", err)
+	}
+
+	stg, err := staging.Init(t.TempDir())
+	if err != nil {
+		t.Fatalf("staging init: %v", err)
+	}
+
+	cfg := config.Default()
+	cfg.BlocksDir = blocksRoot
+	cfg.RustIngestBin = rustBin
+	cfg.InternalToken = "lazy-test-tok"
+	cfg.IdleCheckInterval = 80 * time.Millisecond
+
+	reg := registry.New()
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
+	sup, err := NewManager(cfg, reg, logger)
+	if err != nil {
+		t.Fatalf("NewManager: %v", err)
+	}
+	defer sup.Shutdown()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if err := sup.StartAll(ctx, stg.Dir()); err != nil {
+		t.Fatalf("StartAll: %v", err)
+	}
+
+	// 1. At boot, lazy block must be SLEEPING with 0 running processes
+	entry, ok := reg.Get("swiss_qr_v1")
+	if !ok {
+		t.Fatal("expected lazy block to be registered at boot")
+	}
+	if desc := entry.Descriptor(); desc.State != "SLEEPING" || desc.Replicas != 0 || !desc.Healthy {
+		t.Fatalf("expected SLEEPING lazy block at boot, got %+v", desc)
+	}
+
+	// 2. EnsureBlockAwake wakes the block to RUNNING
+	if err := sup.EnsureBlockAwake(ctx, "swiss_qr_v1"); err != nil {
+		t.Fatalf("EnsureBlockAwake failed: %v", err)
+	}
+	if desc := entry.Descriptor(); desc.State != "RUNNING" || desc.HealthyReplicas != 1 {
+		t.Fatalf("expected RUNNING after wake, got %+v", desc)
+	}
+
+	// 3. After idle_ttl (300ms) with 0 in-flight jobs, reaper must scale back to SLEEPING
+	deadline := time.Now().Add(3 * time.Second)
+	reaped := false
+	for time.Now().Before(deadline) {
+		if entry.Descriptor().State == "SLEEPING" {
+			reaped = true
+			break
+		}
+		time.Sleep(80 * time.Millisecond)
+	}
+	if !reaped {
+		t.Fatalf("expected lazy block to scale-to-zero back to SLEEPING, state=%s", entry.Descriptor().State)
+	}
 }

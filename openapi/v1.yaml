@@ -99,6 +99,61 @@ paths:
           description: Queue full or transient worker failure
         "504":
           description: Job or block timeout
+  /v1/extract/batch:
+    post:
+      summary: Concurrent batch document extraction streaming per-item results via SSE
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [block_name, files]
+              properties:
+                block_name:
+                  type: string
+                hints:
+                  type: string
+                files:
+                  type: array
+                  items:
+                    type: string
+                    format: binary
+      responses:
+        "200":
+          description: SSE stream emitting batch_item events followed by batch_summary
+        "400":
+          description: Invalid multipart or missing fields
+        "404":
+          description: Block not found
+        "413":
+          description: Batch count or file size limit exceeded
+  /v1/extract/local:
+    post:
+      summary: Sidecar-only local file fast-path (requires --mode sidecar and --allow-local-roots)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [block_name, file_path]
+              properties:
+                block_name:
+                  type: string
+                file_path:
+                  type: string
+                hints:
+                  type: object
+                  additionalProperties:
+                    type: string
+      responses:
+        "200":
+          description: Extraction succeeded
+        "403":
+          description: File path outside allowed local roots
+        "404":
+          description: Endpoint disabled (non-sidecar mode) or block not found
   /v1/jobs:
     post:
       summary: Asynchronous job submission

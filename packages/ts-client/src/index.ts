@@ -1,6 +1,8 @@
 export {
   DocPuzzleClient,
   type DocPuzzleClientOptions,
+  type ExtractBatchOptions,
+  type ExtractLocalOptions,
   type ExtractSyncOptions,
   type SubmitJobOptions,
   type WatchJobOptions,
@@ -11,6 +13,10 @@ export {
   type DocPuzzleErrorCode,
 } from "./errors";
 export type {
+  BatchItemCompleted,
+  BatchItemEvent,
+  BatchItemFailed,
+  BatchSummaryEvent,
   BlockDescriptor,
   BlockPayloadMap,
   CreateJobResponse,

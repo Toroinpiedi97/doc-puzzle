@@ -3,6 +3,7 @@ use std::path::PathBuf;
 #[derive(Debug, Clone)]
 pub struct IngestConfig {
     pub port: u16,
+    pub uds_path: Option<PathBuf>,
     pub staging_dir: PathBuf,
     pub internal_token: Option<String>,
 }
@@ -10,6 +11,7 @@ pub struct IngestConfig {
 impl IngestConfig {
     pub fn from_args_and_env() -> Result<Self, String> {
         let mut port: u16 = 0;
+        let mut uds_path: Option<PathBuf> = None;
         let mut staging_dir: Option<PathBuf> = None;
 
         let mut args = std::env::args().skip(1);
@@ -23,6 +25,14 @@ impl IngestConfig {
                         .parse::<u16>()
                         .map_err(|e| format!("Porta non valida '{val}': {e}"))?;
                 }
+                "--uds" => {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| "Manca valore per --uds".to_string())?;
+                    if !val.trim().is_empty() {
+                        uds_path = Some(PathBuf::from(val));
+                    }
+                }
                 "--staging-dir" => {
                     let val = args
                         .next()
@@ -31,6 +41,14 @@ impl IngestConfig {
                 }
                 other => {
                     return Err(format!("Argomento sconosciuto: {other}"));
+                }
+            }
+        }
+
+        if uds_path.is_none() {
+            if let Ok(env_uds) = std::env::var("DOC_PUZZLE_INGEST_UDS") {
+                if !env_uds.trim().is_empty() {
+                    uds_path = Some(PathBuf::from(env_uds));
                 }
             }
         }
@@ -57,6 +75,7 @@ impl IngestConfig {
 
         Ok(Self {
             port,
+            uds_path,
             staging_dir: canonical_staging,
             internal_token,
         })

@@ -28,6 +28,8 @@ pub mod pb {
 struct ReadyBanner {
     puzzle_ready: bool,
     service: &'static str,
+    transport: &'static str,
+    endpoint: String,
     port: u16,
     pid: u32,
 }
@@ -173,10 +175,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .init();
 
     let cfg = IngestConfig::from_args_and_env()?;
-    let bind_addr: SocketAddr = format!("127.0.0.1:{}", cfg.port).parse()?;
-    let listener = TcpListener::bind(bind_addr).await?;
-    let local_port = listener.local_addr()?.port();
-    let incoming = TcpListenerStream::new(listener);
 
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
@@ -201,9 +199,67 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     .max_encoding_message_size(8 * 1024 * 1024);
     let ingest_svc = tonic::service::interceptor::InterceptedService::new(ingest_svc, interceptor);
 
+    let shutdown_fut = async move {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {
+                info!("Shutdown segnale ricevuto, chiusura Rust Ingest...");
+            }
+            _ = shutdown_notify.notified() => {
+                info!("Stdin EOF rilevato, chiusura Rust Ingest...");
+            }
+        }
+    };
+
+    #[cfg(unix)]
+    if let Some(uds_path) = cfg.uds_path {
+        use std::os::unix::fs::PermissionsExt;
+        if let Some(parent) = uds_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        if uds_path.exists() {
+            let _ = std::fs::remove_file(&uds_path);
+        }
+        let uds_listener = tokio::net::UnixListener::bind(&uds_path)?;
+        std::fs::set_permissions(&uds_path, std::fs::Permissions::from_mode(0o600))?;
+        let incoming = tokio_stream::wrappers::UnixListenerStream::new(uds_listener);
+
+        let endpoint = format!("unix://{}", uds_path.display());
+        let banner = serde_json::to_string(&ReadyBanner {
+            puzzle_ready: true,
+            service: "rust-ingest",
+            transport: "uds",
+            endpoint: endpoint.clone(),
+            port: 0,
+            pid: std::process::id(),
+        })?;
+        println!("{banner}");
+        use std::io::Write;
+        let _ = std::io::stdout().flush();
+
+        info!(endpoint = %endpoint, "Rust IngestService in ascolto (UDS)");
+
+        let serve_res = Server::builder()
+            .add_service(health_service)
+            .add_service(ingest_svc)
+            .serve_with_incoming_shutdown(incoming, shutdown_fut)
+            .await;
+
+        let _ = std::fs::remove_file(&uds_path);
+        serve_res?;
+        return Ok(());
+    }
+
+    let bind_addr: SocketAddr = format!("127.0.0.1:{}", cfg.port).parse()?;
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_port = listener.local_addr()?.port();
+    let incoming = TcpListenerStream::new(listener);
+
+    let endpoint = format!("127.0.0.1:{local_port}");
     let banner = serde_json::to_string(&ReadyBanner {
         puzzle_ready: true,
         service: "rust-ingest",
+        transport: "tcp",
+        endpoint: endpoint.clone(),
         port: local_port,
         pid: std::process::id(),
     })?;
@@ -211,21 +267,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     use std::io::Write;
     let _ = std::io::stdout().flush();
 
-    info!(port = local_port, "Rust IngestService in ascolto");
+    info!(endpoint = %endpoint, "Rust IngestService in ascolto (TCP)");
 
     Server::builder()
         .add_service(health_service)
         .add_service(ingest_svc)
-        .serve_with_incoming_shutdown(incoming, async move {
-            tokio::select! {
-                _ = tokio::signal::ctrl_c() => {
-                    info!("Shutdown segnale ricevuto, chiusura Rust Ingest...");
-                }
-                _ = shutdown_notify.notified() => {
-                    info!("Stdin EOF rilevato, chiusura Rust Ingest...");
-                }
-            }
-        })
+        .serve_with_incoming_shutdown(incoming, shutdown_fut)
         .await?;
 
     Ok(())

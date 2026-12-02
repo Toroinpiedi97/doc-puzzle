@@ -288,3 +288,147 @@ func TestGatewayQueueFullReturns503Immediately(t *testing.T) {
 		t.Fatal("expected Retry-After header on 503")
 	}
 }
+
+type selectiveIngest struct{}
+
+func (s *selectiveIngest) InspectAndPrepare(_ context.Context, req *pb.InspectAndPrepareRequest, _ ...grpc.CallOption) (*pb.InspectAndPrepareResponse, error) {
+	// Read staged file content to fail files containing "BAD"
+	p := strings.TrimPrefix(req.FileUri, "file://")
+	data, _ := os.ReadFile(p)
+	if strings.Contains(string(data), "BAD") {
+		return &pb.InspectAndPrepareResponse{
+			Error: &pb.DomainError{
+				Kind:    pb.ErrorKind_ERROR_KIND_INVALID_FILE,
+				Code:    "INGEST_PDF_CORRUPTED",
+				Message: "PDF corrotto",
+			},
+		}, nil
+	}
+	return &pb.InspectAndPrepareResponse{
+		Sha256:       "ok-" + string(data),
+		DetectedMime: "image/png",
+		PageCount:    1,
+	}, nil
+}
+
+func TestGatewayBatchStreamingSSEAndPartialErrors(t *testing.T) {
+	cfg := config.Default()
+	cfg.AuthTokens = []string{"tok-a"}
+	cfg.AllowedHosts = []string{"127.0.0.1", "localhost"}
+
+	stg, _ := staging.Init(t.TempDir())
+	reg := registry.New()
+	reg.SetIngest(&selectiveIngest{}, nil, 1001)
+	reg.UpsertBlock(registry.BlockDescriptor{
+		Name:             "swiss_qr_v1",
+		Version:          "1.0.0",
+		SupportedMimes:   []string{"image/png"},
+		MaxConcurrency:   2,
+		OutputJSONSchema: json.RawMessage(`{"type":"object"}`),
+	}, &mockBlock{}, nil, 1002)
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	runner := pipeline.NewRunner(cfg, reg, nil, stg.Dir(), logger)
+	guard := auth.NewGuard(cfg.AuthTokens, cfg.AllowedHosts, cfg.AllowedOrigins)
+	srv := NewServer(cfg, reg, runner, stg, guard, logger)
+	defer srv.Close()
+
+	ts := httptest.NewServer(srv.Routes())
+	defer ts.Close()
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("block_name", "swiss_qr_v1")
+	for _, item := range []struct{ name, body string }{
+		{"ok1.png", "GOOD-1"},
+		{"bad.png", "BAD-FILE"},
+		{"ok2.png", "GOOD-2"},
+		{"ok3.png", "GOOD-3"},
+	} {
+		fw, _ := mw.CreateFormFile("files", item.name)
+		_, _ = fw.Write([]byte(item.body))
+	}
+	_ = mw.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/v1/extract/batch", &buf)
+	req.Header.Set("Authorization", "Bearer tok-a")
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("POST /v1/extract/batch: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 SSE on batch, got %d", resp.StatusCode)
+	}
+	raw, _ := io.ReadAll(resp.Body)
+	text := string(raw)
+	if strings.Count(text, "event: batch_item") != 4 {
+		t.Fatalf("expected 4 batch_item events, got:\n%s", text)
+	}
+	if !strings.Contains(text, `"succeeded":3,"failed":1`) {
+		t.Fatalf("expected batch_summary with succeeded=3, failed=1, got:\n%s", text)
+	}
+}
+
+func TestGatewayLocalFastPathSecurity(t *testing.T) {
+	allowedDir := t.TempDir()
+	outsideDir := t.TempDir()
+	okFile := allowedDir + "/bill.png"
+	secretFile := outsideDir + "/secret.png"
+	_ = os.WriteFile(okFile, []byte("png-ok"), 0o600)
+	_ = os.WriteFile(secretFile, []byte("png-secret"), 0o600)
+	symlinkEscape := allowedDir + "/escape.png"
+	_ = os.Symlink(secretFile, symlinkEscape)
+
+	// 1. Daemon mode must reject /v1/extract/local with 404
+	cfgDaemon := config.Default()
+	cfgDaemon.Mode = config.ModeDaemon
+	cfgDaemon.AuthTokens = []string{"tok-a"}
+	cfgDaemon.AllowedHosts = []string{"127.0.0.1"}
+	cfgDaemon.AllowLocalRoots = []string{allowedDir}
+	stgD, _ := staging.Init(t.TempDir())
+	regD := registry.New()
+	regD.SetIngest(&mockIngest{mime: "image/png"}, nil, 1001)
+	regD.UpsertBlock(registry.BlockDescriptor{Name: "swiss_qr_v1", SupportedMimes: []string{"image/png"}, MaxConcurrency: 1}, &mockBlock{}, nil, 1002)
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	srvD := NewServer(cfgDaemon, regD, pipeline.NewRunner(cfgDaemon, regD, nil, stgD.Dir(), logger), stgD, auth.NewGuard(cfgDaemon.AuthTokens, cfgDaemon.AllowedHosts, nil), logger)
+	defer srvD.Close()
+
+	reqD := httptest.NewRequest(http.MethodPost, "/v1/extract/local", strings.NewReader(`{"block_name":"swiss_qr_v1","file_path":"`+okFile+`"}`))
+	reqD.Host = "127.0.0.1:8080"
+	reqD.Header.Set("Authorization", "Bearer tok-a")
+	recD := httptest.NewRecorder()
+	srvD.Routes().ServeHTTP(recD, reqD)
+	if recD.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 in daemon mode, got %d", recD.Code)
+	}
+
+	// 2. Sidecar mode with AllowLocalRoots: allows okFile (200), blocks outside & symlink (403)
+	cfgSidecar := cfgDaemon
+	cfgSidecar.Mode = config.ModeSidecar
+	stgS, _ := staging.Init(t.TempDir())
+	srvS := NewServer(cfgSidecar, regD, pipeline.NewRunner(cfgSidecar, regD, nil, stgS.Dir(), logger), stgS, auth.NewGuard(cfgSidecar.AuthTokens, cfgSidecar.AllowedHosts, nil), logger)
+	defer srvS.Close()
+	hS := srvS.Routes()
+
+	for _, blocked := range []string{secretFile, symlinkEscape} {
+		reqB := httptest.NewRequest(http.MethodPost, "/v1/extract/local", strings.NewReader(`{"block_name":"swiss_qr_v1","file_path":"`+blocked+`"}`))
+		reqB.Host = "127.0.0.1:8080"
+		reqB.Header.Set("Authorization", "Bearer tok-a")
+		recB := httptest.NewRecorder()
+		hS.ServeHTTP(recB, reqB)
+		if recB.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for %s, got %d: %s", blocked, recB.Code, recB.Body.String())
+		}
+	}
+
+	reqOK := httptest.NewRequest(http.MethodPost, "/v1/extract/local", strings.NewReader(`{"block_name":"swiss_qr_v1","file_path":"`+okFile+`"}`))
+	reqOK.Host = "127.0.0.1:8080"
+	reqOK.Header.Set("Authorization", "Bearer tok-a")
+	recOK := httptest.NewRecorder()
+	hS.ServeHTTP(recOK, reqOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 for allowed local file, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+}

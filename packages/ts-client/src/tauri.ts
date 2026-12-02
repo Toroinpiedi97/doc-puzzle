@@ -1,4 +1,9 @@
-import { DocPuzzleClient, type DocPuzzleClientOptions } from "./client";
+import {
+  DocPuzzleClient,
+  type DocPuzzleClientOptions,
+  type ExtractLocalOptions,
+} from "./client";
+import type { SyncExtractResponse } from "./types";
 
 export interface SidecarRuntimeDescriptor {
   puzzle_ready?: boolean;
@@ -34,4 +39,11 @@ export function createClientFromRuntimeDescriptor(
     token: resolved.token,
     ...extraOptions,
   });
+}
+
+export function extractLocalFile<TPayload = unknown>(
+  client: DocPuzzleClient,
+  options: ExtractLocalOptions<TPayload>,
+): Promise<SyncExtractResponse<TPayload>> {
+  return client.extractLocal<TPayload>(options);
 }

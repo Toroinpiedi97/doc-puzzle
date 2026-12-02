@@ -74,6 +74,23 @@ def multipart_body(block_name: str, file_bytes: bytes, filename: str = "doc.png"
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
+def multipart_batch_body(
+    block_name: str, files: list[tuple[str, bytes]]
+) -> tuple[bytes, str]:
+    boundary = "----DocPuzzleSmokeBatchBoundary9c1f"
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"block_name\"\r\n\r\n{block_name}\r\n".encode("utf-8"),
+    ]
+    for fname, fbytes in files:
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{fname}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode("utf-8")
+        )
+        parts.append(fbytes)
+        parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
 def http_req(
     url: str,
     method: str = "GET",
@@ -121,6 +138,11 @@ def main() -> int:
         make_swiss_qr_png(png_path)
         png_bytes = png_path.read_bytes()
 
+        allowed_dir = tmp_dir / "allowed_local"
+        allowed_dir.mkdir(parents=True, exist_ok=True)
+        local_ok_path = allowed_dir / "local_bill.png"
+        local_ok_path.write_bytes(png_bytes)
+
         cmd = [
             str(GO_BIN),
             "--mode",
@@ -134,6 +156,8 @@ def main() -> int:
             str(staging_base),
             "--rust-ingest-bin",
             str(RUST_BIN),
+            "--allow-local-roots",
+            str(allowed_dir),
         ]
 
         print("+ Starting doc-puzzle sidecar (--watch-stdin)...", flush=True)
@@ -244,7 +268,54 @@ def main() -> int:
             st, _ = http_req(f"{base_url}/v1/jobs/{del_id}", method="DELETE", headers=auth_hdr)
             assert st == 200
 
-            # 9. Fault Injection: kill -9 Python worker and verify auto-restart + recovery
+            # 9. Batch streaming SSE POST /v1/extract/batch (2 valid + 1 invalid ZIP-as-PDF)
+            batch_body, batch_ct = multipart_batch_body(
+                "swiss_qr_v1",
+                [
+                    ("b1.png", png_bytes),
+                    ("bad.pdf", b"PK\x03\x04\x14\x00\x00\x00"),
+                    ("b2.png", png_bytes),
+                ],
+            )
+            st, batch_sse = http_req(
+                f"{base_url}/v1/extract/batch",
+                method="POST",
+                headers={**auth_hdr, "Content-Type": batch_ct},
+                data=batch_body,
+            )
+            assert st == 200, (st, batch_sse)
+            sse_text = batch_sse.decode("utf-8")
+            assert sse_text.count("event: batch_item") == 3, sse_text
+            assert "event: batch_summary" in sse_text, sse_text
+            assert '"succeeded":2' in sse_text and '"failed":1' in sse_text, sse_text
+            print("  -> Batch SSE /v1/extract/batch (2 OK + 1 partial error) OK", flush=True)
+
+            # 10. Local fast-path POST /v1/extract/local (allowed 200 + outside allowlist 403)
+            local_ok_payload = json.dumps(
+                {"block_name": "swiss_qr_v1", "file_path": str(local_ok_path)}
+            ).encode("utf-8")
+            st, local_res = http_req(
+                f"{base_url}/v1/extract/local",
+                method="POST",
+                headers={**auth_hdr, "Content-Type": "application/json"},
+                data=local_ok_payload,
+            )
+            assert st == 200, (st, local_res)
+            assert json.loads(local_res)["payload"]["iban"] == "CH4431999123000889012"
+
+            local_denied_payload = json.dumps(
+                {"block_name": "swiss_qr_v1", "file_path": str(png_path)}
+            ).encode("utf-8")
+            st, denied_res = http_req(
+                f"{base_url}/v1/extract/local",
+                method="POST",
+                headers={**auth_hdr, "Content-Type": "application/json"},
+                data=local_denied_payload,
+            )
+            assert st == 403, f"Expected 403 for outside allowlist path, got {st}: {denied_res!r}"
+            print("  -> Local fast-path /v1/extract/local (allowlist 200 + denied 403) OK", flush=True)
+
+            # 11. Fault Injection: kill -9 Python worker and verify auto-restart + recovery
             py_pid = find_swiss_qr_pid()
             if py_pid is not None:
                 print(f"  -> Fault injection: SIGKILL swiss_qr worker pid={py_pid}", flush=True)

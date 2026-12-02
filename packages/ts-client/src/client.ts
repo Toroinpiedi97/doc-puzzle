@@ -1,5 +1,7 @@
 import { DocPuzzleError } from "./errors";
 import type {
+  BatchItemEvent,
+  BatchSummaryEvent,
   BlockDescriptor,
   BlockPayloadMap,
   CreateJobResponse,
@@ -26,6 +28,23 @@ export interface DocPuzzleClientOptions {
 export interface ExtractSyncOptions<TPayload = unknown> {
   file: File | Blob;
   filename?: string;
+  blockName: string;
+  hints?: Record<string, string>;
+  parsePayload?: (raw: unknown) => TPayload;
+  signal?: AbortSignal;
+}
+
+export interface ExtractBatchOptions<TPayload = unknown> {
+  files: Array<File | { file: Blob; filename: string }>;
+  blockName: string;
+  hints?: Record<string, string>;
+  onItem?: (item: BatchItemEvent<TPayload>) => void;
+  parsePayload?: (raw: unknown) => TPayload;
+  signal?: AbortSignal;
+}
+
+export interface ExtractLocalOptions<TPayload = unknown> {
+  filePath: string;
   blockName: string;
   hints?: Record<string, string>;
   parsePayload?: (raw: unknown) => TPayload;
@@ -143,6 +162,162 @@ export class DocPuzzleClient {
       return { ...raw, payload: parsedPayload };
     } catch (err) {
       throw normalizeFetchError(err, isTimedOut(), options.signal?.aborted, this.extractTimeoutMs);
+    } finally {
+      cleanup();
+    }
+  }
+
+  public async extractLocal<TPayload = unknown>(
+    options: ExtractLocalOptions<TPayload>,
+  ): Promise<SyncExtractResponse<TPayload>> {
+    if (!options.blockName.trim() || !options.filePath.trim()) {
+      throw new DocPuzzleError({
+        code: "INVALID_ARGUMENT",
+        message: "blockName e filePath obbligatori",
+        retryable: false,
+      });
+    }
+    const { signal, cleanup, isTimedOut } = createTimeoutSignal(
+      this.extractTimeoutMs,
+      options.signal,
+    );
+
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/extract/local`, {
+        method: "POST",
+        headers: await this.buildHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({
+          block_name: options.blockName,
+          file_path: options.filePath,
+          hints: options.hints,
+        }),
+        signal,
+      });
+
+      if (!response.ok) {
+        throw await httpResponseToError(response);
+      }
+
+      const raw = (await response.json()) as SyncExtractResponse<unknown>;
+      const parsedPayload = safeParsePayload(raw.payload, options.parsePayload, raw.job_id);
+      return { ...raw, payload: parsedPayload };
+    } catch (err) {
+      throw normalizeFetchError(err, isTimedOut(), options.signal?.aborted, this.extractTimeoutMs);
+    } finally {
+      cleanup();
+    }
+  }
+
+  public async extractBatch<TPayload = unknown>(
+    options: ExtractBatchOptions<TPayload>,
+  ): Promise<{ items: Array<BatchItemEvent<TPayload>>; summary: BatchSummaryEvent }> {
+    if (!options.blockName.trim()) {
+      throw new DocPuzzleError({
+        code: "INVALID_ARGUMENT",
+        message: "blockName obbligatorio",
+        retryable: false,
+      });
+    }
+    if (!options.files || options.files.length === 0) {
+      throw new DocPuzzleError({
+        code: "INVALID_ARGUMENT",
+        message: "Almeno un file richiesto per extractBatch",
+        retryable: false,
+      });
+    }
+
+    const form = new FormData();
+    form.append("block_name", options.blockName);
+    if (options.hints && Object.keys(options.hints).length > 0) {
+      form.append("hints", JSON.stringify(options.hints));
+    }
+    options.files.forEach((entry, idx) => {
+      if (typeof File !== "undefined" && entry instanceof File) {
+        form.append("files", entry, entry.name);
+      } else {
+        const obj = entry as { file: Blob; filename: string };
+        form.append("files", obj.file, obj.filename || `file-${idx}.bin`);
+      }
+    });
+
+    const { signal, cleanup, isTimedOut } = createTimeoutSignal(
+      this.watchTimeoutMs,
+      options.signal,
+    );
+
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/extract/batch`, {
+        method: "POST",
+        headers: await this.buildHeaders({ Accept: "text/event-stream" }),
+        body: form,
+        signal,
+      });
+      if (!response.ok) {
+        throw await httpResponseToError(response);
+      }
+      if (!response.body) {
+        throw new DocPuzzleError({
+          code: "SSE_UNAVAILABLE",
+          message: "Stream SSE batch privo di body",
+          retryable: true,
+        });
+      }
+
+      const items: Array<BatchItemEvent<TPayload>> = [];
+      let summary: BatchSummaryEvent | null = null;
+
+      const reader = response.body.getReader();
+      const decoder = new TextDecoder();
+      let buffer = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
+        const frames = buffer.split("\n\n");
+        buffer = frames.pop() ?? "";
+
+        for (const frame of frames) {
+          let eventType = "";
+          const dataLines: string[] = [];
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("event:")) {
+              eventType = line.slice(6).trim();
+            } else if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length === 0) continue;
+          const rawJson = dataLines.join("\n");
+
+          if (eventType === "batch_item") {
+            const rawItem = JSON.parse(rawJson) as BatchItemEvent<unknown>;
+            const finalItem: BatchItemEvent<TPayload> =
+              rawItem.status === "COMPLETED"
+                ? {
+                    ...rawItem,
+                    payload: safeParsePayload(rawItem.payload, options.parsePayload, rawItem.job_id),
+                  }
+                : rawItem;
+            items.push(finalItem);
+            options.onItem?.(finalItem);
+          } else if (eventType === "batch_summary") {
+            summary = JSON.parse(rawJson) as BatchSummaryEvent;
+          }
+        }
+      }
+
+      return {
+        items,
+        summary: summary ?? {
+          total: items.length,
+          succeeded: items.filter((i) => i.status === "COMPLETED").length,
+          failed: items.filter((i) => i.status === "FAILED").length,
+          duration_ms: 0,
+        },
+      };
+    } catch (err) {
+      throw normalizeFetchError(err, isTimedOut(), options.signal?.aborted, this.watchTimeoutMs);
     } finally {
       cleanup();
     }

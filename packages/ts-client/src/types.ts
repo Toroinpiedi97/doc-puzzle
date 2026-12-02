@@ -61,6 +61,38 @@ export interface SyncExtractResponse<TPayload = unknown> {
   timings?: StageTimings;
 }
 
+export interface BatchItemCompleted<TPayload = unknown> {
+  index: number;
+  filename: string;
+  job_id: string;
+  status: "COMPLETED";
+  sha256?: string;
+  payload: TPayload;
+  confidence: number;
+  timings?: StageTimings;
+}
+
+export interface BatchItemFailed {
+  index: number;
+  filename: string;
+  job_id: string;
+  status: "FAILED";
+  error_code: string;
+  error_message: string;
+  retryable: boolean;
+}
+
+export type BatchItemEvent<TPayload = unknown> =
+  | BatchItemCompleted<TPayload>
+  | BatchItemFailed;
+
+export interface BatchSummaryEvent {
+  total: number;
+  succeeded: number;
+  failed: number;
+  duration_ms: number;
+}
+
 export interface BlockDescriptor {
   name: string;
   version: string;
@@ -70,6 +102,8 @@ export interface BlockDescriptor {
   replicas: number;
   healthy_replicas: number;
   needs_text: boolean;
+  startup?: "eager" | "lazy";
+  state?: "RUNNING" | "SLEEPING" | "DEGRADED";
   healthy: boolean;
   output_json_schema: Record<string, unknown>;
 }

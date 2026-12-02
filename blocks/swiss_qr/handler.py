@@ -293,7 +293,7 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=0)
-    args = parser.parse_args()
-    serve_block(SwissQRBlock(), port=args.port, max_workers=1, max_concurrent_rpcs=1)
+    from blocks.sdk.server import parse_block_args
+
+    args = parse_block_args()
+    serve_block(SwissQRBlock(), port=args.port, uds_path=args.uds, max_workers=1, max_concurrent_rpcs=1)

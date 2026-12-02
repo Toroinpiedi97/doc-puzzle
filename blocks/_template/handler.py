@@ -38,7 +38,7 @@ class MyCustomBlock(BaseExtractionBlock[CustomOutputSchema]):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser()
-    parser.add_argument("--port", type=int, default=0)
-    args = parser.parse_args()
-    serve_block(MyCustomBlock(), port=args.port)
+    from blocks.sdk.server import parse_block_args
+
+    args = parse_block_args()
+    serve_block(MyCustomBlock(), port=args.port, uds_path=args.uds)

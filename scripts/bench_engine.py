@@ -79,6 +79,23 @@ def multipart_body(block_name: str, file_bytes: bytes, filename: str = "bill.pdf
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
 
+def multipart_batch_body(
+    block_name: str, files: list[tuple[str, bytes]]
+) -> tuple[bytes, str]:
+    boundary = "----DocPuzzleBenchBatchBoundary"
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"block_name\"\r\n\r\n{block_name}\r\n".encode("utf-8"),
+    ]
+    for fname, fbytes in files:
+        parts.append(
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{fname}\"\r\nContent-Type: application/pdf\r\n\r\n".encode("utf-8")
+        )
+        parts.append(fbytes)
+        parts.append(b"\r\n")
+    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
 def call_extract(base_url: str, token: str, pdf_bytes: bytes, no_cache: bool = False) -> tuple[float, str, dict]:
     body, ct = multipart_body("swiss_qr_v1", pdf_bytes)
     headers = {"Authorization": f"Bearer {token}", "Content-Type": ct}
@@ -93,10 +110,35 @@ def call_extract(base_url: str, token: str, pdf_bytes: bytes, no_cache: bool = F
         return elapsed_ms, st, json.loads(raw)
 
 
-def run_bench(replicas: int, pdfs: list[bytes]) -> dict:
-    with tempfile.TemporaryDirectory(prefix=f"dp-bench-r{replicas}-") as tmp:
+def call_extract_batch(
+    base_url: str, token: str, pdfs: list[bytes], no_cache: bool = True
+) -> tuple[float, float, int]:
+    body, ct = multipart_batch_body(
+        "swiss_qr_v1", [(f"doc_{i}.pdf", b) for i, b in enumerate(pdfs)]
+    )
+    headers = {"Authorization": f"Bearer {token}", "Content-Type": ct}
+    if no_cache:
+        headers["Cache-Control"] = "no-cache"
+    req = urllib.request.Request(f"{base_url}/v1/extract/batch", data=body, method="POST", headers=headers)
+    t0 = time.perf_counter()
+    ttfr_ms = 0.0
+    items = 0
+    with urllib.request.urlopen(req, timeout=60) as resp:
+        for raw_line in resp:
+            line = raw_line.decode("utf-8", errors="replace").strip()
+            if line == "event: batch_item":
+                items += 1
+                if ttfr_ms == 0.0:
+                    ttfr_ms = (time.perf_counter() - t0) * 1000.0
+    total_ms = (time.perf_counter() - t0) * 1000.0
+    return ttfr_ms, total_ms, items
+
+
+def run_bench(replicas: int, transport: str, pdfs: list[bytes], run_batch: bool = False) -> dict:
+    with tempfile.TemporaryDirectory(prefix=f"dp-bench-r{replicas}-{transport}-") as tmp:
         env = dict(os.environ)
         env["DOC_PUZZLE_BLOCK_REPLICAS"] = str(replicas)
+        env["DOC_PUZZLE_IPC_TRANSPORT"] = transport
         cmd = [
             str(GO_BIN),
             "--mode",
@@ -134,6 +176,14 @@ def run_bench(replicas: int, pdfs: list[bytes]) -> dict:
                 list(pool.map(lambda b: call_extract(base_url, token, b, no_cache=True), pdfs[2:10]))
             par_ms = (time.perf_counter() - t_par0) * 1000.0
 
+            batch_ttfr_ms = 0.0
+            batch_total_ms = 0.0
+            batch_items = 0
+            if run_batch:
+                batch_ttfr_ms, batch_total_ms, batch_items = call_extract_batch(
+                    base_url, token, pdfs, no_cache=True
+                )
+
             # Fetch /v1/metrics snapshot
             mreq = urllib.request.Request(f"{base_url}/v1/metrics", headers={"Authorization": f"Bearer {token}"})
             with urllib.request.urlopen(mreq, timeout=5) as mresp:
@@ -141,6 +191,7 @@ def run_bench(replicas: int, pdfs: list[bytes]) -> dict:
 
             return {
                 "replicas": replicas,
+                "transport": transport,
                 "boot_ms": boot_ms,
                 "miss_ms": miss_ms,
                 "miss_st": miss_st,
@@ -148,6 +199,9 @@ def run_bench(replicas: int, pdfs: list[bytes]) -> dict:
                 "hit_st": hit_st,
                 "singleflight_8x_ms": sf_ms,
                 "parallel_8_unique_ms": par_ms,
+                "batch_ttfr_ms": batch_ttfr_ms,
+                "batch_total_ms": batch_total_ms,
+                "batch_items": batch_items,
                 "metrics": metrics,
             }
         finally:
@@ -160,28 +214,41 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="dp-bench-pdfs-") as tmp:
         pdfs = [make_multipage_pdf(Path(tmp) / f"bill_{i}.pdf", str(i)) for i in range(10)]
 
-    r1 = run_bench(1, pdfs)
-    r2 = run_bench(2, pdfs)
+    r1_tcp = run_bench(1, "tcp", pdfs)
+    r1_uds = run_bench(1, "uds", pdfs)
+    r2_uds = run_bench(2, "uds", pdfs, run_batch=True)
 
     print("\n=== Doc-Puzzle Performance Benchmark (3-page Swiss QR PDFs) ===")
-    for r in (r1, r2):
-        print(f"\n[replicas={r['replicas']}]")
+    for r in (r1_tcp, r1_uds, r2_uds):
+        print(f"\n[replicas={r['replicas']} transport={r['transport']}]")
         print(f"  Boot (parallel)          : {r['boot_ms']:.1f} ms")
         print(f"  Single PDF (cache MISS)  : {r['miss_ms']:.1f} ms  | Server-Timing: {r['miss_st']}")
         print(f"  Single PDF (cache HIT)   : {r['hit_ms']:.2f} ms  | Server-Timing: {r['hit_st']}")
         print(f"  8x Identical (singlefl.) : {r['singleflight_8x_ms']:.1f} ms")
         print(f"  8x Unique PDFs parallel  : {r['parallel_8_unique_ms']:.1f} ms")
+        if r["batch_items"] > 0:
+            print(
+                f"  10-doc Batch SSE stream  : TTFR={r['batch_ttfr_ms']:.1f} ms | "
+                f"total={r['batch_total_ms']:.1f} ms ({r['batch_items']} items)"
+            )
         m = r["metrics"]
         print(
             f"  Metrics                  : jobs={m['jobs_total']} cache_hits={m['cache_hits']} "
-            f"coalesced={m['singleflight_coalesced_total']} extract_p50={m['latencies']['extract']['p50_ms']:.1f}ms"
+            f"coalesced={m['singleflight_coalesced_total']} "
+            f"ingest_p50={m['latencies']['ingest']['p50_ms']:.2f}ms "
+            f"extract_p50={m['latencies']['extract']['p50_ms']:.1f}ms"
         )
 
-    speedup_cache = r1["miss_ms"] / max(r1["hit_ms"], 0.01)
-    speedup_pool = r1["parallel_8_unique_ms"] / max(r2["parallel_8_unique_ms"], 0.01)
-    print(f"\nSummary:")
+    speedup_cache = r1_uds["miss_ms"] / max(r1_uds["hit_ms"], 0.01)
+    speedup_pool = r1_uds["parallel_8_unique_ms"] / max(r2_uds["parallel_8_unique_ms"], 0.01)
+    print("\nSummary:")
     print(f"  Cache Hit speedup        : {speedup_cache:.1f}x")
-    print(f"  Replicas 1 -> 2 speedup  : {speedup_pool:.2f}x on 8 unique 3-page PDFs")
+    print(f"  Replicas 1 -> 2 speedup  : {speedup_pool:.2f}x on 8 unique 3-page PDFs (UDS)")
+    print(
+        f"  IPC ingest p50 (TCP/UDS) : "
+        f"{r1_tcp['metrics']['latencies']['ingest']['p50_ms']:.2f} ms (TCP) vs "
+        f"{r1_uds['metrics']['latencies']['ingest']['p50_ms']:.2f} ms (UDS)"
+    )
     return 0
 
 

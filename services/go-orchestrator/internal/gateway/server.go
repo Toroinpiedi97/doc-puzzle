@@ -79,6 +79,8 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/blocks", s.handleListBlocks)
 	mux.HandleFunc("GET /v1/blocks/{name}/schema", s.handleBlockSchema)
 	mux.HandleFunc("POST /v1/extract", s.handleExtractSync)
+	mux.HandleFunc("POST /v1/extract/batch", s.handleExtractBatch)
+	mux.HandleFunc("POST /v1/extract/local", s.handleExtractLocal)
 	mux.HandleFunc("POST /v1/jobs", s.handleCreateJob)
 	mux.HandleFunc("GET /v1/jobs/{id}", s.handleGetJob)
 	mux.HandleFunc("DELETE /v1/jobs/{id}", s.handleCancelJob)
