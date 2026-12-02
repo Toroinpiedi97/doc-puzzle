@@ -1,0 +1,189 @@
+openapi: 3.1.0
+info:
+  title: Doc-Puzzle Engine API
+  version: 1.0.0
+  description: Standalone, dynamic, plug-and-play document processing engine API (Sync + Async SSE/Polling).
+servers:
+  - url: http://127.0.0.1:8080
+    description: Local daemon default
+security:
+  - BearerAuth: []
+paths:
+  /v1/health/live:
+    get:
+      summary: Public liveness probe
+      security: []
+      responses:
+        "200":
+          description: Engine process is alive
+  /v1/health:
+    get:
+      summary: Detailed health status for rust-ingest and all Python blocks
+      responses:
+        "200":
+          description: All components healthy
+        "503":
+          description: One or more components degraded
+  /v1/openapi.yaml:
+    get:
+      summary: Retrieve live OpenAPI 3.1 specification
+      responses:
+        "200":
+          description: OpenAPI YAML document
+  /v1/blocks:
+    get:
+      summary: List dynamically loaded extraction blocks with capabilities and JSON Schemas
+      responses:
+        "200":
+          description: List of registered blocks
+  /v1/blocks/{name}/schema:
+    get:
+      summary: Retrieve output JSON Schema for a block (Pydantic serialization mode)
+      parameters:
+        - name: name
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: JSON Schema object
+        "404":
+          description: Block not found
+  /v1/extract:
+    post:
+      summary: Synchronous 1-shot document extraction
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [block_name, file]
+              properties:
+                block_name:
+                  type: string
+                hints:
+                  type: string
+                  description: Optional JSON object string of key-value hints
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "200":
+          description: Extraction succeeded
+        "400":
+          description: Invalid multipart/argument or security violation
+        "404":
+          description: Block not found
+        "413":
+          description: Payload, page count, or image dimensions exceed limits
+        "415":
+          description: Unsupported MIME type
+        "422":
+          description: Invalid/corrupted/encrypted file, schema mismatch, or quarantined document
+        "503":
+          description: Queue full or transient worker failure
+        "504":
+          description: Job or block timeout
+  /v1/jobs:
+    post:
+      summary: Asynchronous job submission
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: false
+          schema:
+            type: string
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [block_name, file]
+              properties:
+                block_name:
+                  type: string
+                hints:
+                  type: string
+                file:
+                  type: string
+                  format: binary
+      responses:
+        "202":
+          description: Job accepted
+        "400":
+          description: Invalid request
+        "413":
+          description: File too large
+  /v1/jobs/{id}:
+    get:
+      summary: Poll latest snapshot for a job (owner-scoped)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Latest JobEvent snapshot
+        "404":
+          description: Job not found
+    delete:
+      summary: Cancel an active job server-side (owner-scoped)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: Cancellation requested
+        "404":
+          description: Job not found
+  /v1/jobs/{id}/ticket:
+    post:
+      summary: Issue a one-time 30s ticket for browser EventSource SSE connections
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+      responses:
+        "200":
+          description: One-time ticket issued
+        "404":
+          description: Job not found
+  /v1/jobs/{id}/stream:
+    get:
+      summary: Stream job lifecycle events via Server-Sent Events (Bearer or ?ticket=)
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema:
+            type: string
+        - name: after
+          in: query
+          required: false
+          schema:
+            type: integer
+        - name: ticket
+          in: query
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: SSE stream of JobEvent JSON payloads
+        "404":
+          description: Job not found
+components:
+  securitySchemes:
+    BearerAuth:
+      type: http
+      scheme: bearer
