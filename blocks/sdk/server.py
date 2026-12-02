@@ -1,0 +1,212 @@
+from __future__ import annotations
+
+import hmac
+import json
+import logging
+import os
+import signal
+import sys
+import threading
+from concurrent import futures
+from typing import Any
+
+import grpc
+from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+from pydantic import ValidationError
+
+from blocks.sdk.base import BaseExtractionBlock, BlockContext, BlockError, resolve_file_uri
+from puzzle.v1 import pipeline_pb2 as pb
+from puzzle.v1 import pipeline_pb2_grpc as pb_grpc
+
+logger = logging.getLogger("puzzle.sdk")
+
+
+class InternalTokenInterceptor(grpc.ServerInterceptor):
+    def __init__(self, expected_token: str | None) -> None:
+        self._expected = expected_token
+
+    def intercept_service(self, continuation: Any, handler_call_details: Any) -> Any:
+        if not self._expected:
+            return continuation(handler_call_details)
+
+        metadata = dict(handler_call_details.invocation_metadata or ())
+        provided = metadata.get("x-puzzle-internal-token", "")
+        if not isinstance(provided, str) or not hmac.compare_digest(provided, self._expected):
+            def unauthenticated_behavior(request: Any, context: grpc.ServicerContext) -> None:
+                context.abort(grpc.StatusCode.UNAUTHENTICATED, "Token interno non valido")
+
+            return grpc.unary_unary_rpc_method_handler(unauthenticated_behavior)
+
+        return continuation(handler_call_details)
+
+
+class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
+    def __init__(self, block: BaseExtractionBlock[Any]) -> None:
+        self._block = block
+
+    def Describe(self, request: pb.DescribeRequest, context: grpc.ServicerContext) -> pb.DescribeResponse:
+        schema = self._block.output_model.model_json_schema(mode="serialization")
+        return pb.DescribeResponse(
+            name=self._block.name,
+            version=self._block.version,
+            description=self._block.description,
+            supported_mimes=list(self._block.supported_mimes),
+            output_json_schema=json.dumps(schema, ensure_ascii=False),
+        )
+
+    def Extract(self, request: pb.ExtractRequest, context: grpc.ServicerContext) -> pb.ExtractResponse:
+        if not context.is_active():
+            return pb.ExtractResponse(
+                block_name=self._block.name,
+                error=pb.DomainError(
+                    kind=pb.ERROR_KIND_TRANSIENT,
+                    code="RPC_CANCELED",
+                    message="Richiesta annullata dal chiamante",
+                ),
+            )
+
+        try:
+            file_path = resolve_file_uri(request.file_uri)
+            ctx = BlockContext(
+                job_id=request.job_id,
+                file_uri=request.file_uri,
+                file_path=file_path,
+                mime=request.detected_mime,
+                pre_extracted_text=request.pre_extracted_text,
+                hints=dict(request.hints),
+                is_active=context.is_active,
+            )
+            result = self._block.process(ctx)
+            return pb.ExtractResponse(
+                block_name=self._block.name,
+                payload_json=result.data.model_dump_json(),
+                confidence=max(0.0, min(1.0, float(result.confidence))),
+            )
+
+        except ValidationError as exc:
+            # Privacy (nLPD): log only error types and field locations, never raw values.
+            safe_locs = [
+                {"type": e.get("type"), "loc": e.get("loc")}
+                for e in exc.errors()
+            ]
+            logger.warning("Schema mismatch job=%s details=%s", request.job_id, safe_locs)
+            first_msg = exc.errors()[0]["msg"] if exc.errors() else "Schema non valido"
+            return pb.ExtractResponse(
+                block_name=self._block.name,
+                error=pb.DomainError(
+                    kind=pb.ERROR_KIND_EXTRACTION_SCHEMA,
+                    code="SCHEMA_VALIDATION_FAILED",
+                    message=first_msg,
+                ),
+            )
+
+        except BlockError as exc:
+            logger.warning(
+                "Domain error job=%s code=%s retryable=%s",
+                request.job_id,
+                exc.code,
+                exc.retryable,
+            )
+            kind = pb.ERROR_KIND_TRANSIENT if exc.retryable else pb.ERROR_KIND_INVALID_FILE
+            return pb.ExtractResponse(
+                block_name=self._block.name,
+                error=pb.DomainError(
+                    kind=kind,
+                    code=exc.code,
+                    message=exc.message,
+                ),
+            )
+
+        except Exception:
+            logger.exception("Unhandled crash in block=%s job=%s", self._block.name, request.job_id)
+            return pb.ExtractResponse(
+                block_name=self._block.name,
+                error=pb.DomainError(
+                    kind=pb.ERROR_KIND_INTERNAL,
+                    code="UNHANDLED_BLOCK_EXCEPTION",
+                    message="Errore interno imprevisto nel blocco di estrazione",
+                ),
+            )
+
+
+def _configure_stderr_logging() -> None:
+    root = logging.getLogger()
+    if not root.handlers:
+        handler = logging.StreamHandler(sys.stderr)
+        handler.setFormatter(logging.Formatter("%(asctime)s %(levelname)s [%(name)s] %(message)s"))
+        root.addHandler(handler)
+        root.setLevel(logging.INFO)
+
+
+def _start_stdin_eof_watchdog(server: grpc.Server) -> None:
+    def _watch() -> None:
+        try:
+            while True:
+                chunk = sys.stdin.buffer.read(64)
+                if not chunk:
+                    break
+        except Exception:
+            pass
+        logger.info("Stdin EOF rilevato, arresto blocco...")
+        server.stop(grace=1.0).wait(timeout=2.0)
+        os._exit(0)
+
+    t = threading.Thread(target=_watch, name="stdin-eof-watchdog", daemon=True)
+    t.start()
+
+
+def serve_block(
+    block: BaseExtractionBlock[Any],
+    port: int = 0,
+    max_workers: int = 1,
+    max_concurrent_rpcs: int | None = None,
+) -> None:
+    _configure_stderr_logging()
+
+    internal_token = os.environ.get("DOC_PUZZLE_INTERNAL_TOKEN", "").strip() or None
+    interceptors = [InternalTokenInterceptor(internal_token)] if internal_token else []
+
+    server = grpc.server(
+        futures.ThreadPoolExecutor(max_workers=max_workers),
+        interceptors=interceptors,
+        maximum_concurrent_rpcs=max_concurrent_rpcs or max_workers,
+        options=[
+            ("grpc.max_receive_message_length", 8 * 1024 * 1024),
+            ("grpc.max_send_message_length", 8 * 1024 * 1024),
+        ],
+    )
+    pb_grpc.add_ExtractionBlockServiceServicer_to_server(BlockServicer(block), server)
+
+    health_servicer = health.HealthServicer()
+    health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
+    health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
+    health_servicer.set(
+        "puzzle.v1.ExtractionBlockService",
+        health_pb2.HealthCheckResponse.SERVING,
+    )
+
+    bound_port = server.add_insecure_port(f"127.0.0.1:{port}")
+    if bound_port == 0:
+        raise RuntimeError(f"Impossibile fare bind su 127.0.0.1:{port}")
+
+    server.start()
+    _start_stdin_eof_watchdog(server)
+
+    def _handle_signal(_signum: int, _frame: Any) -> None:
+        server.stop(grace=1.0)
+
+    signal.signal(signal.SIGTERM, _handle_signal)
+    signal.signal(signal.SIGINT, _handle_signal)
+
+    ready_payload = {
+        "puzzle_ready": True,
+        "service": "block",
+        "block": block.name,
+        "port": bound_port,
+        "pid": os.getpid(),
+    }
+    sys.stdout.write(json.dumps(ready_payload) + "\n")
+    sys.stdout.flush()
+
+    logger.info("Blocco '%s' in ascolto su 127.0.0.1:%d", block.name, bound_port)
+    server.wait_for_termination()

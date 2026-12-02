@@ -1,0 +1,4 @@
+name = "my_custom_block_v1"
+entrypoint = "handler.py"
+max_concurrency = 1
+mimes = ["application/pdf", "image/png", "image/jpeg"]

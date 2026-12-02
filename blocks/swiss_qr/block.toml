@@ -1,0 +1,4 @@
+name = "swiss_qr_v1"
+entrypoint = "handler.py"
+max_concurrency = 1
+mimes = ["application/pdf", "image/png", "image/jpeg", "image/webp"]

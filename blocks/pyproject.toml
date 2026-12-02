@@ -1,0 +1,22 @@
+[project]
+name = "doc-puzzle-blocks"
+version = "0.1.0"
+description = "Doc-Puzzle Python SDK and hot-swappable extraction blocks"
+requires-python = ">=3.11"
+dependencies = [
+    "grpcio>=1.68.0",
+    "grpcio-health-checking>=1.68.0",
+    "protobuf>=5.29.0,<6.0.0",
+    "pydantic>=2.9.0",
+    "zxing-cpp>=2.2.0",
+    "pypdfium2>=4.30.0",
+    "opencv-python-headless>=4.10.0",
+    "numpy>=1.26.0",
+    "pillow>=10.4.0",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "qrcode>=8.0",
+]

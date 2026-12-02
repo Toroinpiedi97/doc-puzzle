@@ -1,0 +1,11 @@
+[project]
+name = "doc-puzzle-block-swiss-qr"
+version = "0.1.0"
+requires-python = ">=3.11"
+dependencies = [
+    "zxing-cpp>=2.2.0",
+    "pypdfium2>=4.30.0",
+    "opencv-python-headless>=4.10.0",
+    "numpy>=1.26.0",
+    "pillow>=10.4.0",
+]
