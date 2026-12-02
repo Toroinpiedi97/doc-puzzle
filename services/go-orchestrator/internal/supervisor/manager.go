@@ -1,0 +1,574 @@
+package supervisor
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/BurntSushi/toml"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	healthpb "google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/metadata"
+
+	pb "doc-puzzle/gen/puzzle/v1"
+	"doc-puzzle/internal/config"
+	"doc-puzzle/internal/registry"
+)
+
+type BlockManifest struct {
+	Name           string   `toml:"name"`
+	Entrypoint     string   `toml:"entrypoint"`
+	PythonBin      string   `toml:"python_bin"`
+	MaxConcurrency int      `toml:"max_concurrency"`
+	Mimes          []string `toml:"mimes"`
+}
+
+type readyHandshake struct {
+	PuzzleReady bool   `json:"puzzle_ready"`
+	Service     string `json:"service"`
+	Block       string `json:"block"`
+	Port        int    `json:"port"`
+	PID         int    `json:"pid"`
+}
+
+type managedProcess struct {
+	name      string
+	dirName   string
+	manifest  BlockManifest
+	cmd       *exec.Cmd
+	stdinPipe io.WriteCloser
+	conn      *grpc.ClientConn
+	epoch     uint64
+	stopCh    chan struct{}
+}
+
+type Manager struct {
+	cfg      config.Config
+	reg      *registry.Registry
+	logger   *slog.Logger
+	jobObj   *jobHandle
+	mu       sync.Mutex
+	ingest   *managedProcess
+	blocks   map[string]*managedProcess
+	shutting bool
+	parentCtx context.Context
+}
+
+func NewManager(cfg config.Config, reg *registry.Registry, logger *slog.Logger) (*Manager, error) {
+	jh, err := initJobObject()
+	if err != nil {
+		return nil, fmt.Errorf("inizializzazione job object: %w", err)
+	}
+	return &Manager{
+		cfg:    cfg,
+		reg:    reg,
+		logger: logger,
+		jobObj: jh,
+		blocks: make(map[string]*managedProcess),
+	}, nil
+}
+
+func (m *Manager) StartAll(ctx context.Context, stagingDir string) error {
+	m.mu.Lock()
+	m.parentCtx = ctx
+	m.mu.Unlock()
+
+	if m.cfg.ExternalIngestAddr != "" {
+		conn, err := m.dialGRPC(m.cfg.ExternalIngestAddr)
+		if err != nil {
+			return fmt.Errorf("connessione external ingest %s: %w", m.cfg.ExternalIngestAddr, err)
+		}
+		if err := m.waitGRPCHealth(ctx, conn, ""); err != nil {
+			_ = conn.Close()
+			return fmt.Errorf("health check external ingest fallito: %w", err)
+		}
+		m.reg.SetIngest(pb.NewIngestServiceClient(conn), conn, 0)
+		m.logger.Info("connesso a rust-ingest esterno", "addr", m.cfg.ExternalIngestAddr)
+	} else {
+		if err := m.startIngest(ctx, stagingDir); err != nil {
+			return err
+		}
+	}
+
+	pattern := filepath.Join(m.cfg.BlocksDir, "*", "block.toml")
+	matches, err := filepath.Glob(pattern)
+	if err != nil {
+		return fmt.Errorf("scansione blocchi fallita: %w", err)
+	}
+
+	seenNames := make(map[string]string)
+	for _, manifestPath := range matches {
+		blockDir := filepath.Dir(manifestPath)
+		dirName := filepath.Base(blockDir)
+		if strings.HasPrefix(dirName, "_") {
+			continue
+		}
+
+		var cfg BlockManifest
+		if _, err := toml.DecodeFile(manifestPath, &cfg); err != nil {
+			return fmt.Errorf("manifest invalido %s: %w", manifestPath, err)
+		}
+		if cfg.Name == "" || cfg.Entrypoint == "" {
+			return fmt.Errorf("campi obbligatori (name, entrypoint) mancanti in %s", manifestPath)
+		}
+		if prevDir, dup := seenNames[cfg.Name]; dup {
+			return fmt.Errorf("nome blocco duplicato %q in %s e %s", cfg.Name, prevDir, dirName)
+		}
+		seenNames[cfg.Name] = dirName
+		if cfg.MaxConcurrency <= 0 {
+			cfg.MaxConcurrency = 1
+		}
+
+		if err := m.startBlock(ctx, dirName, cfg); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func (m *Manager) startIngest(ctx context.Context, stagingDir string) error {
+	args := []string{"--port", "0", "--staging-dir", stagingDir}
+	cmd := exec.Command(m.cfg.RustIngestBin, args...)
+	cmd.Env = append(os.Environ(), fmt.Sprintf("DOC_PUZZLE_INTERNAL_TOKEN=%s", m.cfg.InternalToken))
+	configureProcessGroup(cmd)
+
+	proc, handshake, err := m.launchAndHandshake(ctx, "rust-ingest", cmd)
+	if err != nil {
+		return fmt.Errorf("avvio rust-ingest fallito: %w", err)
+	}
+
+	addr := fmt.Sprintf("127.0.0.1:%d", handshake.Port)
+	conn, err := m.dialGRPC(addr)
+	if err != nil {
+		m.stopProcess(proc)
+		return fmt.Errorf("dial gRPC rust-ingest fallito: %w", err)
+	}
+	if err := m.waitGRPCHealth(ctx, conn, ""); err != nil {
+		_ = conn.Close()
+		m.stopProcess(proc)
+		return fmt.Errorf("health check rust-ingest fallito: %w", err)
+	}
+
+	proc.conn = conn
+	proc.epoch = m.reg.SetIngest(pb.NewIngestServiceClient(conn), conn, handshake.Port)
+
+	m.mu.Lock()
+	old := m.ingest
+	m.ingest = proc
+	m.mu.Unlock()
+	if old != nil {
+		m.stopProcess(old)
+	}
+
+	go m.watchProcessExit(proc, func() {
+		m.handleUnexpectedExit("rust-ingest", func(c context.Context) error {
+			return m.startIngest(c, stagingDir)
+		})
+	})
+
+	m.logger.Info("rust-ingest avviato", "port", handshake.Port, "pid", handshake.PID, "epoch", proc.epoch)
+	return nil
+}
+
+func (m *Manager) startBlock(ctx context.Context, dirName string, manifest BlockManifest) error {
+	moduleName := strings.TrimSuffix(manifest.Entrypoint, ".py")
+	moduleName = strings.ReplaceAll(moduleName, "/", ".")
+	pyModule := fmt.Sprintf("blocks.%s.%s", dirName, moduleName)
+
+	rootDir := filepath.Dir(m.cfg.BlocksDir)
+	blockDir := filepath.Join(m.cfg.BlocksDir, dirName)
+	pyCmd, pyArgs := m.resolvePythonCommand(blockDir, manifest.PythonBin, pyModule)
+
+	cmd := exec.Command(pyCmd, pyArgs...)
+	cmd.Dir = rootDir
+	pyPath := fmt.Sprintf("%s%c%s", rootDir, os.PathListSeparator, filepath.Join(m.cfg.BlocksDir, "gen"))
+	cmd.Env = append(
+		os.Environ(),
+		fmt.Sprintf("PYTHONPATH=%s", pyPath),
+		fmt.Sprintf("DOC_PUZZLE_INTERNAL_TOKEN=%s", m.cfg.InternalToken),
+		"PYTHONUNBUFFERED=1",
+	)
+	configureProcessGroup(cmd)
+
+	proc, handshake, err := m.launchAndHandshake(ctx, manifest.Name, cmd)
+	if err != nil {
+		return fmt.Errorf("avvio blocco %s fallito: %w", manifest.Name, err)
+	}
+	proc.dirName = dirName
+	proc.manifest = manifest
+
+	addr := fmt.Sprintf("127.0.0.1:%d", handshake.Port)
+	conn, err := m.dialGRPC(addr)
+	if err != nil {
+		m.stopProcess(proc)
+		return fmt.Errorf("dial gRPC blocco %s fallito: %w", manifest.Name, err)
+	}
+	if err := m.waitGRPCHealth(ctx, conn, ""); err != nil {
+		_ = conn.Close()
+		m.stopProcess(proc)
+		return fmt.Errorf("health check blocco %s fallito: %w", manifest.Name, err)
+	}
+
+	client := pb.NewExtractionBlockServiceClient(conn)
+	descCtx, cancel := context.WithTimeout(m.withInternalAuth(ctx), 5*time.Second)
+	descResp, err := client.Describe(descCtx, &pb.DescribeRequest{})
+	cancel()
+	if err != nil {
+		_ = conn.Close()
+		m.stopProcess(proc)
+		return fmt.Errorf("Describe() blocco %s fallito: %w", manifest.Name, err)
+	}
+
+	mimes := descResp.SupportedMimes
+	if len(mimes) == 0 {
+		mimes = manifest.Mimes
+	}
+	descriptor := registry.BlockDescriptor{
+		Name:             manifest.Name,
+		Version:          descResp.Version,
+		Description:      descResp.Description,
+		SupportedMimes:   mimes,
+		MaxConcurrency:   manifest.MaxConcurrency,
+		Healthy:          true,
+		OutputJSONSchema: json.RawMessage(descResp.OutputJsonSchema),
+	}
+
+	entry := m.reg.UpsertBlock(descriptor, client, conn, handshake.Port)
+	proc.conn = conn
+	proc.epoch = entry.Active().Epoch
+
+	m.mu.Lock()
+	old := m.blocks[manifest.Name]
+	m.blocks[manifest.Name] = proc
+	m.mu.Unlock()
+	if old != nil {
+		m.stopProcess(old)
+	}
+
+	go m.watchProcessExit(proc, func() {
+		m.reg.SetBlockHealthy(manifest.Name, false)
+		m.handleUnexpectedExit(manifest.Name, func(c context.Context) error {
+			return m.startBlock(c, dirName, manifest)
+		})
+	})
+
+	m.logger.Info("blocco python avviato", "name", manifest.Name, "port", handshake.Port, "pid", handshake.PID, "epoch", proc.epoch)
+	return nil
+}
+
+// RestartBlock restarts a block only if its current epoch matches expectedEpoch.
+func (m *Manager) RestartBlock(ctx context.Context, name string, expectedEpoch uint64) error {
+	m.mu.Lock()
+	if m.shutting {
+		m.mu.Unlock()
+		return errors.New("supervisor in shutdown")
+	}
+	proc, ok := m.blocks[name]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("blocco sconosciuto: %s", name)
+	}
+	if proc.epoch != expectedEpoch {
+		m.mu.Unlock()
+		return nil // Already restarted by another caller
+	}
+	dirName := proc.dirName
+	manifest := proc.manifest
+	m.mu.Unlock()
+
+	m.logger.Warn("riavvio blocco richiesto per timeout/errore", "name", name, "epoch", expectedEpoch)
+	m.reg.SetBlockHealthy(name, false)
+	m.stopProcess(proc)
+	return m.startBlock(ctx, dirName, manifest)
+}
+
+func (m *Manager) RestartIngest(ctx context.Context, expectedEpoch uint64, stagingDir string) error {
+	if m.cfg.ExternalIngestAddr != "" {
+		return nil
+	}
+	m.mu.Lock()
+	if m.shutting || m.ingest == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	if m.ingest.epoch != expectedEpoch {
+		m.mu.Unlock()
+		return nil
+	}
+	old := m.ingest
+	m.mu.Unlock()
+
+	m.logger.Warn("riavvio rust-ingest richiesto per timeout", "epoch", expectedEpoch)
+	m.stopProcess(old)
+	return m.startIngest(ctx, stagingDir)
+}
+
+func (m *Manager) Shutdown() {
+	m.mu.Lock()
+	m.shutting = true
+	var all []*managedProcess
+	if m.ingest != nil {
+		all = append(all, m.ingest)
+		m.ingest = nil
+	}
+	for k, p := range m.blocks {
+		all = append(all, p)
+		delete(m.blocks, k)
+	}
+	m.mu.Unlock()
+
+	for _, p := range all {
+		m.stopProcess(p)
+	}
+	closeJobObject(m.jobObj)
+}
+
+func (m *Manager) launchAndHandshake(ctx context.Context, name string, cmd *exec.Cmd) (*managedProcess, readyHandshake, error) {
+	stdinPipe, err := cmd.StdinPipe()
+	if err != nil {
+		return nil, readyHandshake{}, err
+	}
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		_ = stdinPipe.Close()
+		return nil, readyHandshake{}, err
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		_ = stdinPipe.Close()
+		return nil, readyHandshake{}, err
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = stdinPipe.Close()
+		return nil, readyHandshake{}, err
+	}
+	_ = assignToJobObject(m.jobObj, cmd)
+
+	// Drain stderr continuously to slog
+	go m.drainStream(name, "stderr", stderrPipe)
+
+	readyCh := make(chan readyHandshake, 1)
+	errCh := make(chan error, 1)
+
+	// Read stdout for ready banner, then keep draining continuously to prevent 64KB pipe deadlock.
+	go func() {
+		scanner := bufio.NewScanner(stdoutPipe)
+		scanner.Buffer(make([]byte, 64*1024), 1024*1024)
+		gotReady := false
+		for scanner.Scan() {
+			line := scanner.Text()
+			if !gotReady {
+				var hs readyHandshake
+				if jsonErr := json.Unmarshal([]byte(line), &hs); jsonErr == nil && hs.PuzzleReady && hs.Port > 0 {
+					gotReady = true
+					readyCh <- hs
+					continue
+				}
+			}
+			m.logger.Debug("child stdout", "service", name, "line", line)
+		}
+		if !gotReady {
+			if scanErr := scanner.Err(); scanErr != nil {
+				errCh <- fmt.Errorf("lettura stdout %s: %w", name, scanErr)
+			} else {
+				errCh <- fmt.Errorf("stdout %s chiuso prima del banner ready", name)
+			}
+		}
+	}()
+
+	proc := &managedProcess{
+		name:      name,
+		cmd:       cmd,
+		stdinPipe: stdinPipe,
+		stopCh:    make(chan struct{}),
+	}
+
+	timer := time.NewTimer(15 * time.Second)
+	defer timer.Stop()
+
+	select {
+	case hs := <-readyCh:
+		return proc, hs, nil
+	case err := <-errCh:
+		m.stopProcess(proc)
+		return nil, readyHandshake{}, err
+	case <-timer.C:
+		m.stopProcess(proc)
+		return nil, readyHandshake{}, fmt.Errorf("timeout handshake ready per %s", name)
+	case <-ctx.Done():
+		m.stopProcess(proc)
+		return nil, readyHandshake{}, ctx.Err()
+	}
+}
+
+func (m *Manager) watchProcessExit(proc *managedProcess, onUnexpected func()) {
+	err := proc.cmd.Wait()
+	select {
+	case <-proc.stopCh:
+		return
+	default:
+	}
+
+	m.mu.Lock()
+	shutting := m.shutting
+	m.mu.Unlock()
+	if shutting {
+		return
+	}
+
+	m.logger.Error("processo figlio terminato inattesamente", "service", proc.name, "err", err)
+	if proc.conn != nil {
+		_ = proc.conn.Close()
+	}
+	onUnexpected()
+}
+
+func (m *Manager) handleUnexpectedExit(name string, restartFn func(context.Context) error) {
+	m.mu.Lock()
+	ctx := m.parentCtx
+	shutting := m.shutting
+	m.mu.Unlock()
+	if shutting || ctx == nil || ctx.Err() != nil {
+		return
+	}
+
+	time.Sleep(300 * time.Millisecond)
+	if err := restartFn(ctx); err != nil {
+		m.logger.Error("auto-restart fallito", "service", name, "err", err)
+	}
+}
+
+func (m *Manager) stopProcess(proc *managedProcess) {
+	if proc == nil {
+		return
+	}
+	select {
+	case <-proc.stopCh:
+	default:
+		close(proc.stopCh)
+	}
+	if proc.conn != nil {
+		_ = proc.conn.Close()
+	}
+	if proc.stdinPipe != nil {
+		_ = proc.stdinPipe.Close()
+	}
+	if proc.cmd != nil && proc.cmd.Process != nil {
+		terminateProcessGroup(proc.cmd)
+		done := make(chan struct{})
+		go func() {
+			_, _ = proc.cmd.Process.Wait()
+			close(done)
+		}()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			forceKillProcessGroup(proc.cmd)
+			<-done
+		}
+	}
+}
+
+func (m *Manager) drainStream(service, stream string, r io.Reader) {
+	scanner := bufio.NewScanner(r)
+	scanner.Buffer(make([]byte, 32*1024), 512*1024)
+	for scanner.Scan() {
+		m.logger.Info("child log", "service", service, "stream", stream, "msg", scanner.Text())
+	}
+}
+
+func (m *Manager) dialGRPC(addr string) (*grpc.ClientConn, error) {
+	return grpc.NewClient(
+		addr,
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+		grpc.WithDefaultCallOptions(
+			grpc.MaxCallRecvMsgSize(8*1024*1024),
+			grpc.MaxCallSendMsgSize(8*1024*1024),
+		),
+	)
+}
+
+func (m *Manager) waitGRPCHealth(ctx context.Context, conn *grpc.ClientConn, service string) error {
+	hc := healthpb.NewHealthClient(conn)
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		callCtx, cancel := context.WithTimeout(m.withInternalAuth(ctx), 1*time.Second)
+		resp, err := hc.Check(callCtx, &healthpb.HealthCheckRequest{Service: service})
+		cancel()
+		if err == nil && resp.Status == healthpb.HealthCheckResponse_SERVING {
+			return nil
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(100 * time.Millisecond):
+		}
+	}
+	return fmt.Errorf("timeout gRPC health check (%s)", service)
+}
+
+func (m *Manager) withInternalAuth(ctx context.Context) context.Context {
+	if m.cfg.InternalToken == "" {
+		return ctx
+	}
+	return metadata.AppendToOutgoingContext(ctx, "x-puzzle-internal-token", m.cfg.InternalToken)
+}
+
+// resolvePythonCommand follows the precedence:
+// 1. Bundled python-build-standalone
+// 2. Explicit python_bin in block.toml or block-local .venv
+// 3. Shared blocks/.venv
+// 4. uv run fallback
+func (m *Manager) resolvePythonCommand(blockDir, manifestBin, pyModule string) (string, []string) {
+	if m.cfg.PythonStandalone != "" {
+		if _, err := os.Stat(m.cfg.PythonStandalone); err == nil {
+			return m.cfg.PythonStandalone, []string{"-m", pyModule, "--port", "0"}
+		}
+	}
+
+	exe, _ := os.Executable()
+	exeDir := filepath.Dir(exe)
+	bundledCandidates := []string{
+		filepath.Join(exeDir, "python", "bin", "python3"),
+		filepath.Join(exeDir, "python", "python.exe"),
+		filepath.Join(exeDir, "..", "resources", "doc-puzzle", "python", "bin", "python3"),
+		filepath.Join(exeDir, "..", "resources", "doc-puzzle", "python", "python.exe"),
+	}
+	for _, c := range bundledCandidates {
+		if _, err := os.Stat(c); err == nil {
+			return c, []string{"-m", pyModule, "--port", "0"}
+		}
+	}
+
+	if manifestBin != "" {
+		return manifestBin, []string{"-m", pyModule, "--port", "0"}
+	}
+
+	venvRel := filepath.Join(".venv", "bin", "python")
+	if runtime.GOOS == "windows" {
+		venvRel = filepath.Join(".venv", "Scripts", "python.exe")
+	}
+
+	for _, base := range []string{blockDir, m.cfg.BlocksDir} {
+		candidate := filepath.Join(base, venvRel)
+		if _, err := os.Stat(candidate); err == nil {
+			return candidate, []string{"-m", pyModule, "--port", "0"}
+		}
+	}
+
+	return "uv", []string{"run", "--project", m.cfg.BlocksDir, "--no-sync", "python", "-m", pyModule, "--port", "0"}
+}

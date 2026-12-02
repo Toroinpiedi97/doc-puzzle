@@ -1,0 +1,291 @@
+package config
+
+import (
+	"crypto/rand"
+	"encoding/hex"
+	"flag"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+type Mode string
+
+const (
+	ModeSidecar Mode = "sidecar"
+	ModeDaemon  Mode = "daemon"
+)
+
+type Config struct {
+	Mode               Mode          `toml:"mode"`
+	ListenAddr         string        `toml:"listen_addr"`
+	RuntimeFile        string        `toml:"runtime_file"`
+	AuthTokens         []string      `toml:"auth_tokens"`
+	AllowedHosts       []string      `toml:"allowed_hosts"`
+	AllowedOrigins     []string      `toml:"allowed_origins"`
+	BlocksDir          string        `toml:"blocks_dir"`
+	StagingDir         string        `toml:"staging_dir"`
+	RustIngestBin      string        `toml:"rust_ingest_bin"`
+	ExternalIngestAddr string        `toml:"external_ingest_addr"`
+	PythonStandalone   string        `toml:"python_standalone"`
+	MaxUploadBytes     int64         `toml:"max_upload_bytes"`
+	MaxPages           uint32        `toml:"max_pages"`
+	MaxPixels          uint64        `toml:"max_pixels"`
+	MaxTextBytes       uint32        `toml:"max_text_bytes"`
+	MaxConcurrency     int           `toml:"max_concurrency"`
+	MaxQueueDepth      int           `toml:"max_queue_depth"`
+	JobTimeout         time.Duration `toml:"job_timeout"`
+	IngestTimeout      time.Duration `toml:"ingest_timeout"`
+	BlockTimeout       time.Duration `toml:"block_timeout"`
+	EventTTL           time.Duration `toml:"event_ttl"`
+	QuarantineTTL      time.Duration `toml:"quarantine_ttl"`
+	InternalToken      string        `toml:"-"`
+}
+
+func Default() Config {
+	return Config{
+		Mode:       ModeSidecar,
+		ListenAddr: "",
+		AllowedHosts: []string{
+			"127.0.0.1",
+			"localhost",
+			"::1",
+		},
+		AllowedOrigins: []string{
+			"tauri://localhost",
+			"http://tauri.localhost",
+			"https://tauri.localhost",
+			"http://localhost:3000",
+			"http://localhost:5173",
+		},
+		MaxUploadBytes: 25 * 1024 * 1024,
+		MaxPages:       100,
+		MaxPixels:      50_000_000,
+		MaxTextBytes:   512 * 1024,
+		MaxConcurrency: 4,
+		MaxQueueDepth:  32,
+		JobTimeout:     2 * time.Minute,
+		IngestTimeout:  10 * time.Second,
+		BlockTimeout:   45 * time.Second,
+		EventTTL:       30 * time.Minute,
+		QuarantineTTL:  15 * time.Minute,
+	}
+}
+
+func Load(args []string) (Config, error) {
+	cfg := Default()
+
+	fs := flag.NewFlagSet("doc-puzzle", flag.ContinueOnError)
+	var configFile string
+	var modeStr string
+	var listenAddr string
+	var runtimeFile string
+	var blocksDir string
+	var stagingDir string
+	var rustIngestBin string
+	var externalIngest string
+
+	fs.StringVar(&configFile, "config", "", "Path to optional TOML config file")
+	fs.StringVar(&modeStr, "mode", "", "Engine mode: sidecar | daemon")
+	fs.StringVar(&listenAddr, "listen", "", "HTTP listen address (e.g. 127.0.0.1:8080)")
+	fs.StringVar(&runtimeFile, "runtime-file", "", "Path to write sidecar runtime.json")
+	fs.StringVar(&blocksDir, "blocks-dir", "", "Path to blocks directory")
+	fs.StringVar(&stagingDir, "staging-dir", "", "Base path for staging directory")
+	fs.StringVar(&rustIngestBin, "rust-ingest-bin", "", "Path to rust-ingest binary")
+	fs.StringVar(&externalIngest, "ingest-addr", "", "External rust-ingest gRPC address")
+
+	if err := fs.Parse(args); err != nil {
+		return cfg, err
+	}
+
+	if configFile != "" {
+		if _, err := toml.DecodeFile(configFile, &cfg); err != nil {
+			return cfg, fmt.Errorf("lettura config %s: %w", configFile, err)
+		}
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_MODE"); v != "" {
+		cfg.Mode = Mode(strings.ToLower(strings.TrimSpace(v)))
+	}
+	if modeStr != "" {
+		cfg.Mode = Mode(strings.ToLower(strings.TrimSpace(modeStr)))
+	}
+	if cfg.Mode != ModeSidecar && cfg.Mode != ModeDaemon {
+		return cfg, fmt.Errorf("mode non valido: %q (atteso sidecar|daemon)", cfg.Mode)
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_LISTEN_ADDR"); v != "" {
+		cfg.ListenAddr = v
+	}
+	if listenAddr != "" {
+		cfg.ListenAddr = listenAddr
+	}
+	if cfg.ListenAddr == "" {
+		if cfg.Mode == ModeSidecar {
+			cfg.ListenAddr = "127.0.0.1:0"
+		} else {
+			cfg.ListenAddr = "127.0.0.1:8080"
+		}
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_RUNTIME_FILE"); v != "" {
+		cfg.RuntimeFile = v
+	}
+	if runtimeFile != "" {
+		cfg.RuntimeFile = runtimeFile
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_TOKEN"); v != "" {
+		cfg.AuthTokens = splitCSV(v)
+	}
+	if v := os.Getenv("DOC_PUZZLE_TOKENS"); v != "" {
+		cfg.AuthTokens = splitCSV(v)
+	}
+	if v := os.Getenv("DOC_PUZZLE_ALLOWED_HOSTS"); v != "" {
+		cfg.AllowedHosts = splitCSV(v)
+	}
+	if v := os.Getenv("DOC_PUZZLE_ALLOWED_ORIGINS"); v != "" {
+		cfg.AllowedOrigins = splitCSV(v)
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_BLOCKS_DIR"); v != "" {
+		cfg.BlocksDir = v
+	}
+	if blocksDir != "" {
+		cfg.BlocksDir = blocksDir
+	}
+	if cfg.BlocksDir == "" {
+		cfg.BlocksDir = resolveDefaultBlocksDir()
+	}
+	if abs, err := filepath.Abs(cfg.BlocksDir); err == nil {
+		cfg.BlocksDir = abs
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_STAGING_DIR"); v != "" {
+		cfg.StagingDir = v
+	}
+	if stagingDir != "" {
+		cfg.StagingDir = stagingDir
+	}
+	if cfg.StagingDir == "" {
+		cfg.StagingDir = os.TempDir()
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_RUST_INGEST_BIN"); v != "" {
+		cfg.RustIngestBin = v
+	}
+	if rustIngestBin != "" {
+		cfg.RustIngestBin = rustIngestBin
+	}
+	if v := os.Getenv("DOC_PUZZLE_INGEST_ADDR"); v != "" {
+		cfg.ExternalIngestAddr = v
+	}
+	if externalIngest != "" {
+		cfg.ExternalIngestAddr = externalIngest
+	}
+	if cfg.RustIngestBin == "" && cfg.ExternalIngestAddr == "" {
+		cfg.RustIngestBin = resolveDefaultRustIngestBin()
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_PYTHON_STANDALONE"); v != "" {
+		cfg.PythonStandalone = v
+	}
+
+	if v := os.Getenv("DOC_PUZZLE_MAX_UPLOAD_BYTES"); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			cfg.MaxUploadBytes = n
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_MAX_CONCURRENCY"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxConcurrency = n
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_MAX_QUEUE_DEPTH"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			cfg.MaxQueueDepth = n
+		}
+	}
+
+	if len(cfg.AuthTokens) == 0 {
+		if cfg.Mode == ModeSidecar {
+			tok, err := randomHex(32)
+			if err != nil {
+				return cfg, err
+			}
+			cfg.AuthTokens = []string{tok}
+		} else {
+			return cfg, fmt.Errorf("DOC_PUZZLE_TOKEN obbligatorio in modalità daemon")
+		}
+	}
+
+	internalTok, err := randomHex(32)
+	if err != nil {
+		return cfg, err
+	}
+	cfg.InternalToken = internalTok
+
+	return cfg, nil
+}
+
+func randomHex(nBytes int) (string, error) {
+	b := make([]byte, nBytes)
+	if _, err := rand.Read(b); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(b), nil
+}
+
+func splitCSV(raw string) []string {
+	parts := strings.Split(raw, ",")
+	out := make([]string, 0, len(parts))
+	for _, p := range parts {
+		if t := strings.TrimSpace(p); t != "" {
+			out = append(out, t)
+		}
+	}
+	return out
+}
+
+func resolveDefaultBlocksDir() string {
+	exe, _ := os.Executable()
+	exeDir := filepath.Dir(exe)
+	candidates := []string{
+		filepath.Join(exeDir, "blocks"),
+		filepath.Join(exeDir, "..", "resources", "doc-puzzle", "blocks"),
+		"blocks",
+		filepath.Join("..", "..", "blocks"),
+	}
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && info.IsDir() {
+			return c
+		}
+	}
+	return "blocks"
+}
+
+func resolveDefaultRustIngestBin() string {
+	exe, _ := os.Executable()
+	exeDir := filepath.Dir(exe)
+	binName := "rust-ingest"
+	if os.PathSeparator == '\\' {
+		binName = "rust-ingest.exe"
+	}
+	candidates := []string{
+		filepath.Join(exeDir, binName),
+		filepath.Join("services", "rust-ingest", "target", "release", binName),
+		filepath.Join("..", "rust-ingest", "target", "release", binName),
+		filepath.Join("..", "..", "services", "rust-ingest", "target", "release", binName),
+	}
+	for _, c := range candidates {
+		if info, err := os.Stat(c); err == nil && !info.IsDir() {
+			return c
+		}
+	}
+	return binName
+}
