@@ -1,0 +1,21 @@
+services:
+  doc-puzzle:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.engine
+    ports:
+      - "8080:8080"
+    environment:
+      DOC_PUZZLE_MODE: daemon
+      DOC_PUZZLE_LISTEN_ADDR: 0.0.0.0:8080
+      DOC_PUZZLE_TOKEN: ${DOC_PUZZLE_TOKEN:-dev-local-token-change-me}
+      DOC_PUZZLE_ALLOWED_HOSTS: ${DOC_PUZZLE_ALLOWED_HOSTS:-127.0.0.1,localhost,doc-puzzle}
+      DOC_PUZZLE_ALLOWED_ORIGINS: ${DOC_PUZZLE_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=512m
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:8080/v1/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 5s

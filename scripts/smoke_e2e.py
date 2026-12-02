@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""Cross-platform End-to-End Smoke + Fault-Injection Suite for Doc-Puzzle Engine."""
+
+from __future__ import annotations
+
+import json
+import os
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BLOCKS_VENV_PY = ROOT / "blocks" / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+GO_BIN = ROOT / "services" / "go-orchestrator" / "bin" / ("doc-puzzle.exe" if os.name == "nt" else "doc-puzzle")
+RUST_BIN = ROOT / "services" / "rust-ingest" / "target" / "release" / ("rust-ingest.exe" if os.name == "nt" else "rust-ingest")
+
+SAMPLE_SPC = "\n".join(
+    [
+        "SPC",
+        "0200",
+        "1",
+        "CH4431999123000889012",
+        "S",
+        "Robert Schneider AG",
+        "Rue du Lac",
+        "1268",
+        "2501",
+        "Biel",
+        "CH",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "1949.75",
+        "CHF",
+        "S",
+        "Pia-Maria Rutschmann-Schnyder",
+        "Grosse Marktgasse",
+        "28",
+        "9400",
+        "Rorschach",
+        "CH",
+        "QRR",
+        "210000000003139471430009017",
+        "Smoke E2E",
+        "EPD",
+    ]
+)
+
+
+def make_swiss_qr_png(out_path: Path) -> None:
+    import qrcode
+
+    qrcode.make(SAMPLE_SPC).save(out_path)
+
+
+def multipart_body(block_name: str, file_bytes: bytes, filename: str = "doc.png") -> tuple[bytes, str]:
+    boundary = "----DocPuzzleSmokeBoundary7e9a"
+    parts = [
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"block_name\"\r\n\r\n{block_name}\r\n".encode("utf-8"),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: application/octet-stream\r\n\r\n".encode("utf-8"),
+        file_bytes,
+        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+    ]
+    return b"".join(parts), f"multipart/form-data; boundary={boundary}"
+
+
+def http_req(
+    url: str,
+    method: str = "GET",
+    headers: dict[str, str] | None = None,
+    data: bytes | None = None,
+    timeout: float = 20.0,
+) -> tuple[int, bytes]:
+    req = urllib.request.Request(url, data=data, method=method, headers=headers or {})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.status, resp.read()
+    except urllib.error.HTTPError as err:
+        return err.code, err.read()
+
+
+def find_swiss_qr_pid() -> int | None:
+    if os.name == "nt":
+        return None
+    out = subprocess.check_output(["ps", "-eo", "pid,args"], text=True)
+    for line in out.splitlines():
+        if "blocks.swiss_qr.handler" in line and "python" in line:
+            return int(line.strip().split()[0])
+    return None
+
+
+def main() -> int:
+    if not GO_BIN.exists():
+        print(f"ERROR: Go binary missing at {GO_BIN}", file=sys.stderr)
+        return 1
+    if not RUST_BIN.exists():
+        print(f"ERROR: Rust binary missing at {RUST_BIN}", file=sys.stderr)
+        return 1
+
+    with tempfile.TemporaryDirectory(prefix="dp-smoke-") as tmp:
+        tmp_dir = Path(tmp)
+        runtime_file = tmp_dir / "runtime.json"
+        staging_base = tmp_dir / "staging_base"
+        staging_sub = staging_base / "doc-puzzle-staging"
+        staging_sub.mkdir(parents=True, exist_ok=True)
+        (staging_sub / ".doc-puzzle-staging-marker").write_text("doc-puzzle-staging-v1\n", encoding="utf-8")
+        (staging_sub / "job-orphan-crash.bin").write_bytes(b"orphan")
+        (staging_sub / "keep.txt").write_text("do-not-delete", encoding="utf-8")
+
+        png_path = tmp_dir / "swiss_qr.png"
+        make_swiss_qr_png(png_path)
+        png_bytes = png_path.read_bytes()
+
+        cmd = [
+            str(GO_BIN),
+            "--mode",
+            "sidecar",
+            "--runtime-file",
+            str(runtime_file),
+            "--blocks-dir",
+            str(ROOT / "blocks"),
+            "--staging-dir",
+            str(staging_base),
+            "--rust-ingest-bin",
+            str(RUST_BIN),
+        ]
+
+        print("+ Starting doc-puzzle sidecar...", flush=True)
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        try:
+            assert proc.stdout is not None
+            ready_line = proc.stdout.readline()
+            ready = json.loads(ready_line)
+            assert ready.get("puzzle_ready") is True, ready
+            base_url = ready["url"]
+            token = ready["token"]
+            auth_hdr = {"Authorization": f"Bearer {token}"}
+            print(f"  -> Ready at {base_url} (runtime.json exists={runtime_file.exists()})", flush=True)
+
+            # 1. Verify staging selective recovery (job-orphan-crash.bin removed, keep.txt intact)
+            assert not (staging_sub / "job-orphan-crash.bin").exists(), "Orphan job file was not cleaned!"
+            assert (staging_sub / "keep.txt").exists(), "Unrelated file in staging was deleted!"
+
+            # 2. Health + Dynamic Block Discovery
+            st, body = http_req(f"{base_url}/v1/health", headers=auth_hdr)
+            assert st == 200, (st, body)
+            health = json.loads(body)
+            assert health["ingest"] is True and health["blocks"]["swiss_qr_v1"] is True, health
+
+            st, body = http_req(f"{base_url}/v1/blocks", headers=auth_hdr)
+            assert st == 200, (st, body)
+            blocks = json.loads(body)["blocks"]
+            assert any(b["name"] == "swiss_qr_v1" for b in blocks), blocks
+
+            # 3. Security checks: 401 without Bearer, 403 disallowed Origin, 403 spoofed Host
+            st, _ = http_req(f"{base_url}/v1/blocks")
+            assert st == 401, f"Expected 401, got {st}"
+
+            st, _ = http_req(f"{base_url}/v1/blocks", headers={**auth_hdr, "Origin": "https://evil.example"})
+            assert st == 403, f"Expected 403 for Origin, got {st}"
+
+            st, _ = http_req(f"{base_url}/v1/blocks", headers={**auth_hdr, "Host": "evil.attacker.com:8080"})
+            assert st == 403, f"Expected 403 for Host, got {st}"
+
+            # 4. Invalid input: ZIP renamed .pdf -> 415 Unsupported Media Type
+            zip_body, zip_ct = multipart_body("swiss_qr_v1", b"PK\x03\x04\x14\x00\x00\x00", "evil.pdf")
+            st, err_body = http_req(
+                f"{base_url}/v1/extract",
+                method="POST",
+                headers={**auth_hdr, "Content-Type": zip_ct},
+                data=zip_body,
+            )
+            assert st == 415, f"Expected 415 for ZIP-as-PDF, got {st}: {err_body!r}"
+
+            # 5. Sync 1-shot POST /v1/extract on real Swiss QR PNG
+            ok_body, ok_ct = multipart_body("swiss_qr_v1", png_bytes, "bill.png")
+            st, res_bytes = http_req(
+                f"{base_url}/v1/extract",
+                method="POST",
+                headers={**auth_hdr, "Content-Type": ok_ct},
+                data=ok_body,
+            )
+            assert st == 200, (st, res_bytes)
+            res = json.loads(res_bytes)
+            assert res["payload"]["iban"] == "CH4431999123000889012"
+            assert res["payload"]["amount"] == "1949.75"
+            print("  -> Sync /v1/extract OK", flush=True)
+
+            # 6. Concurrent requests on max_concurrency=1 block (both must succeed)
+            def do_sync() -> int:
+                b, ct = multipart_body("swiss_qr_v1", png_bytes, "conc.png")
+                code, _ = http_req(
+                    f"{base_url}/v1/extract",
+                    method="POST",
+                    headers={**auth_hdr, "Content-Type": ct},
+                    data=b,
+                )
+                return code
+
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                codes = list(pool.map(lambda _: do_sync(), range(2)))
+            assert codes == [200, 200], f"Concurrent requests failed: {codes}"
+            print("  -> Concurrency (2x max_concurrency=1) OK", flush=True)
+
+            # 7. Async POST /v1/jobs + SSE /stream + Polling GET /v1/jobs/{id}
+            b_async, ct_async = multipart_body("swiss_qr_v1", png_bytes, "async.png")
+            st, job_bytes = http_req(
+                f"{base_url}/v1/jobs",
+                method="POST",
+                headers={**auth_hdr, "Content-Type": ct_async, "Idempotency-Key": "smoke-1"},
+                data=b_async,
+            )
+            assert st == 202, (st, job_bytes)
+            job_id = json.loads(job_bytes)["job_id"]
+
+            st, sse_bytes = http_req(f"{base_url}/v1/jobs/{job_id}/stream", headers=auth_hdr)
+            assert st == 200 and b'"status":"COMPLETED"' in sse_bytes, (st, sse_bytes)
+
+            st, snap_bytes = http_req(f"{base_url}/v1/jobs/{job_id}", headers=auth_hdr)
+            assert st == 200 and json.loads(snap_bytes)["status"] == "COMPLETED"
+            print("  -> Async + SSE + Polling OK", flush=True)
+
+            # 8. DELETE /v1/jobs/{id}
+            b_del, ct_del = multipart_body("swiss_qr_v1", png_bytes, "del.png")
+            st, del_job_bytes = http_req(
+                f"{base_url}/v1/jobs",
+                method="POST",
+                headers={**auth_hdr, "Content-Type": ct_del},
+                data=b_del,
+            )
+            assert st == 202
+            del_id = json.loads(del_job_bytes)["job_id"]
+            st, _ = http_req(f"{base_url}/v1/jobs/{del_id}", method="DELETE", headers=auth_hdr)
+            assert st == 200
+
+            # 9. Fault Injection: kill -9 Python worker and verify auto-restart + recovery
+            py_pid = find_swiss_qr_pid()
+            if py_pid is not None:
+                print(f"  -> Fault injection: SIGKILL swiss_qr worker pid={py_pid}", flush=True)
+                os.kill(py_pid, signal.SIGKILL)
+                # Wait briefly for supervisor auto-restart
+                recovered = False
+                for _ in range(40):
+                    time.sleep(0.15)
+                    st_h, body_h = http_req(f"{base_url}/v1/health", headers=auth_hdr)
+                    if st_h == 200 and json.loads(body_h)["blocks"]["swiss_qr_v1"] is True:
+                        recovered = True
+                        break
+                assert recovered, "Worker did not auto-recover after SIGKILL"
+
+                b_after, ct_after = multipart_body("swiss_qr_v1", png_bytes, "after_kill.png")
+                st_after, _ = http_req(
+                    f"{base_url}/v1/extract",
+                    method="POST",
+                    headers={**auth_hdr, "Content-Type": ct_after},
+                    data=b_after,
+                )
+                assert st_after == 200, f"Extraction after worker kill failed: {st_after}"
+                print("  -> Fault injection recovery OK", flush=True)
+
+        finally:
+            proc.terminate()
+            try:
+                proc.wait(timeout=8)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+        assert not runtime_file.exists(), "runtime.json was not cleaned up on shutdown"
+        print("OK: All E2E smoke + fault-injection checks passed!", flush=True)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

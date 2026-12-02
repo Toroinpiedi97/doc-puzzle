@@ -1,0 +1,9 @@
+mode = "daemon"
+listen_addr = "127.0.0.1:8080"
+allowed_hosts = ["127.0.0.1", "localhost", "::1"]
+allowed_origins = ["http://localhost:3000", "http://localhost:5173", "tauri://localhost"]
+max_upload_bytes = 26214400
+max_pages = 100
+max_pixels = 50000000
+max_concurrency = 4
+max_queue_depth = 32

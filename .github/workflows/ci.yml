@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  drift-checks:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: bufbuild/buf-setup-action@v1
+      - uses: astral-sh/setup-uv@v5
+      - name: Check Protobuf lint & stub drift
+        run: uv run python scripts/gen_proto.py --check
+      - name: Check JSON Schema & TypeScript drift
+        run: |
+          cd blocks && uv sync --frozen
+          cd .. && blocks/.venv/bin/python scripts/export_schemas.py --check
+
+  rust-ingest:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - name: Test & Clippy
+        working-directory: services/rust-ingest
+        run: |
+          cargo test -- --nocapture
+          cargo clippy -- -D warnings
+
+  python-blocks:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+      - name: Pytest
+        working-directory: blocks
+        env:
+          PYTHONPATH: ${{ github.workspace }}:${{ github.workspace }}/blocks/gen
+        run: |
+          uv sync --frozen
+          uv run pytest -v
+
+  go-orchestrator:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+      - name: Go Test (-race on Unix)
+        working-directory: services/go-orchestrator
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            go test -v ./...
+          else
+            go test -race -v ./...
+          fi
+
+  ts-client:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Typecheck, Test & Build
+        working-directory: packages/ts-client
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm typecheck
+          pnpm test
+          pnpm build
+
+  docker-compose-smoke:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & Healthcheck Docker Compose
+        run: |
+          docker compose build
+          docker compose up -d --wait
+          curl -fsS http://127.0.0.1:8080/v1/health/live
+          docker compose down -v
