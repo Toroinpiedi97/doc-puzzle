@@ -17,6 +17,7 @@ export interface DocPuzzleClientOptions {
   getHeaders?: () => Record<string, string> | Promise<Record<string, string>>;
   fetchImpl?: typeof fetch;
   uploadTimeoutMs?: number;
+  extractTimeoutMs?: number;
   watchTimeoutMs?: number;
   maxReconnectAttempts?: number;
   reconnectBaseDelayMs?: number;
@@ -54,6 +55,7 @@ export class DocPuzzleClient {
   private readonly getHeaders?: DocPuzzleClientOptions["getHeaders"];
   private readonly fetchImpl: typeof fetch;
   private readonly uploadTimeoutMs: number;
+  private readonly extractTimeoutMs: number;
   private readonly watchTimeoutMs: number;
   private readonly maxReconnectAttempts: number;
   private readonly reconnectBaseDelayMs: number;
@@ -64,6 +66,7 @@ export class DocPuzzleClient {
     this.getHeaders = options.getHeaders;
     this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
     this.uploadTimeoutMs = options.uploadTimeoutMs ?? 30_000;
+    this.extractTimeoutMs = options.extractTimeoutMs ?? 120_000;
     this.watchTimeoutMs = options.watchTimeoutMs ?? 130_000;
     this.maxReconnectAttempts = options.maxReconnectAttempts ?? 5;
     this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 400;
@@ -108,12 +111,18 @@ export class DocPuzzleClient {
     return data.blocks ?? [];
   }
 
+  public async extractKnownBlock<K extends KnownBlockName>(
+    options: Omit<ExtractSyncOptions<BlockPayloadMap[K]>, "blockName"> & { blockName: K },
+  ): Promise<SyncExtractResponse<BlockPayloadMap[K]>> {
+    return this.extractSync<BlockPayloadMap[K]>(options);
+  }
+
   public async extractSync<TPayload = unknown>(
     options: ExtractSyncOptions<TPayload>,
   ): Promise<SyncExtractResponse<TPayload>> {
     const form = buildUploadForm(options);
     const { signal, cleanup, isTimedOut } = createTimeoutSignal(
-      this.uploadTimeoutMs,
+      this.extractTimeoutMs,
       options.signal,
     );
 
@@ -130,13 +139,10 @@ export class DocPuzzleClient {
       }
 
       const raw = (await response.json()) as SyncExtractResponse<unknown>;
-      const parsedPayload = options.parsePayload
-        ? options.parsePayload(raw.payload)
-        : (raw.payload as TPayload);
-
+      const parsedPayload = safeParsePayload(raw.payload, options.parsePayload, raw.job_id);
       return { ...raw, payload: parsedPayload };
     } catch (err) {
-      throw normalizeFetchError(err, isTimedOut(), options.signal?.aborted, this.uploadTimeoutMs);
+      throw normalizeFetchError(err, isTimedOut(), options.signal?.aborted, this.extractTimeoutMs);
     } finally {
       cleanup();
     }
@@ -253,7 +259,7 @@ export class DocPuzzleClient {
           while (true) {
             const { value, done } = await reader.read();
             if (done) break;
-            buffer += decoder.decode(value, { stream: true });
+            buffer += decoder.decode(value, { stream: true }).replace(/\r\n/g, "\n");
 
             const frames = buffer.split("\n\n");
             buffer = frames.pop() ?? "";
@@ -286,9 +292,7 @@ export class DocPuzzleClient {
               lastSeq = parsed.seq;
 
               if (parsed.status === "COMPLETED") {
-                const payload = options.parsePayload
-                  ? options.parsePayload(parsed.payload)
-                  : (parsed.payload as TPayload);
+                const payload = safeParsePayload(parsed.payload, options.parsePayload, options.jobId);
                 const completed: JobCompletedEvent<TPayload> = { ...parsed, payload };
                 options.onEvent?.(completed);
                 return completed;
@@ -311,9 +315,7 @@ export class DocPuzzleClient {
           // Stream closed before terminal event; check polling snapshot once
           const snap = await this.getJob<unknown>(options.jobId, signal);
           if (snap.status === "COMPLETED") {
-            const payload = options.parsePayload
-              ? options.parsePayload(snap.payload)
-              : (snap.payload as TPayload);
+            const payload = safeParsePayload(snap.payload, options.parsePayload, options.jobId);
             const completed: JobCompletedEvent<TPayload> = { ...snap, payload };
             options.onEvent?.(completed);
             return completed;
@@ -459,6 +461,28 @@ function buildUploadForm(options: {
     options.filename ?? (typeof File !== "undefined" && options.file instanceof File ? options.file.name : "document.bin");
   form.append("file", options.file, resolvedName);
   return form;
+}
+
+function safeParsePayload<TPayload>(
+  raw: unknown,
+  parsePayload: ((raw: unknown) => TPayload) | undefined,
+  jobId?: string,
+): TPayload {
+  if (!parsePayload) {
+    return raw as TPayload;
+  }
+  try {
+    return parsePayload(raw);
+  } catch (err) {
+    if (err instanceof DocPuzzleError) throw err;
+    throw new DocPuzzleError({
+      code: "SCHEMA_VALIDATION_FAILED",
+      message: "Il payload ricevuto non rispetta lo schema atteso",
+      retryable: false,
+      jobId,
+      cause: err,
+    });
+  }
 }
 
 async function httpResponseToError(response: Response, jobId?: string): Promise<DocPuzzleError> {

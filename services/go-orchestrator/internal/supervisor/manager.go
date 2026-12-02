@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -51,19 +52,30 @@ type managedProcess struct {
 	stdinPipe io.WriteCloser
 	conn      *grpc.ClientConn
 	epoch     uint64
+	startedAt time.Time
 	stopCh    chan struct{}
+	stopOnce  sync.Once
+	waitDone  chan struct{}
+	waitErr   error
+}
+
+type backoffState struct {
+	failures int
 }
 
 type Manager struct {
-	cfg      config.Config
-	reg      *registry.Registry
-	logger   *slog.Logger
-	jobObj   *jobHandle
-	mu       sync.Mutex
-	ingest   *managedProcess
-	blocks   map[string]*managedProcess
-	shutting bool
-	parentCtx context.Context
+	cfg        config.Config
+	reg        *registry.Registry
+	logger     *slog.Logger
+	jobObj     *jobHandle
+	mu         sync.Mutex
+	ingest     *managedProcess
+	blocks     map[string]*managedProcess
+	restartMus map[string]*sync.Mutex
+	backoffs   map[string]*backoffState
+	stagingDir string
+	shutting   bool
+	parentCtx  context.Context
 }
 
 func NewManager(cfg config.Config, reg *registry.Registry, logger *slog.Logger) (*Manager, error) {
@@ -72,17 +84,50 @@ func NewManager(cfg config.Config, reg *registry.Registry, logger *slog.Logger) 
 		return nil, fmt.Errorf("inizializzazione job object: %w", err)
 	}
 	return &Manager{
-		cfg:    cfg,
-		reg:    reg,
-		logger: logger,
-		jobObj: jh,
-		blocks: make(map[string]*managedProcess),
+		cfg:        cfg,
+		reg:        reg,
+		logger:     logger,
+		jobObj:     jh,
+		blocks:     make(map[string]*managedProcess),
+		restartMus: make(map[string]*sync.Mutex),
+		backoffs:   make(map[string]*backoffState),
 	}, nil
+}
+
+func (m *Manager) serviceRestartMu(name string) *sync.Mutex {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	mu, ok := m.restartMus[name]
+	if !ok {
+		mu = &sync.Mutex{}
+		m.restartMus[name] = mu
+	}
+	return mu
+}
+
+func (m *Manager) nextBackoff(name string, uptime time.Duration) time.Duration {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	st, ok := m.backoffs[name]
+	if !ok {
+		st = &backoffState{}
+		m.backoffs[name] = st
+	}
+	if uptime >= 60*time.Second {
+		st.failures = 0
+	}
+	st.failures++
+	delay := 300 * time.Millisecond << min(st.failures-1, 5)
+	if delay > 10*time.Second {
+		delay = 10 * time.Second
+	}
+	return delay
 }
 
 func (m *Manager) StartAll(ctx context.Context, stagingDir string) error {
 	m.mu.Lock()
 	m.parentCtx = ctx
+	m.stagingDir = stagingDir
 	m.mu.Unlock()
 
 	if m.cfg.ExternalIngestAddr != "" {
@@ -131,7 +176,7 @@ func (m *Manager) StartAll(ctx context.Context, stagingDir string) error {
 			cfg.MaxConcurrency = 1
 		}
 
-		if err := m.startBlock(ctx, dirName, cfg); err != nil {
+		if err := m.startBlock(ctx, dirName, cfg, stagingDir); err != nil {
 			return err
 		}
 	}
@@ -174,7 +219,7 @@ func (m *Manager) startIngest(ctx context.Context, stagingDir string) error {
 	}
 
 	go m.watchProcessExit(proc, func() {
-		m.handleUnexpectedExit("rust-ingest", func(c context.Context) error {
+		m.handleUnexpectedExit("rust-ingest", proc.epoch, proc.startedAt, func(c context.Context) error {
 			return m.startIngest(c, stagingDir)
 		})
 	})
@@ -183,7 +228,7 @@ func (m *Manager) startIngest(ctx context.Context, stagingDir string) error {
 	return nil
 }
 
-func (m *Manager) startBlock(ctx context.Context, dirName string, manifest BlockManifest) error {
+func (m *Manager) startBlock(ctx context.Context, dirName string, manifest BlockManifest, stagingDir string) error {
 	moduleName := strings.TrimSuffix(manifest.Entrypoint, ".py")
 	moduleName = strings.ReplaceAll(moduleName, "/", ".")
 	pyModule := fmt.Sprintf("blocks.%s.%s", dirName, moduleName)
@@ -199,6 +244,8 @@ func (m *Manager) startBlock(ctx context.Context, dirName string, manifest Block
 		os.Environ(),
 		fmt.Sprintf("PYTHONPATH=%s", pyPath),
 		fmt.Sprintf("DOC_PUZZLE_INTERNAL_TOKEN=%s", m.cfg.InternalToken),
+		fmt.Sprintf("DOC_PUZZLE_MAX_CONCURRENCY=%s", strconv.Itoa(manifest.MaxConcurrency)),
+		fmt.Sprintf("DOC_PUZZLE_STAGING_DIR=%s", stagingDir),
 		"PYTHONUNBUFFERED=1",
 	)
 	configureProcessGroup(cmd)
@@ -260,8 +307,8 @@ func (m *Manager) startBlock(ctx context.Context, dirName string, manifest Block
 
 	go m.watchProcessExit(proc, func() {
 		m.reg.SetBlockHealthy(manifest.Name, false)
-		m.handleUnexpectedExit(manifest.Name, func(c context.Context) error {
-			return m.startBlock(c, dirName, manifest)
+		m.handleUnexpectedExit(manifest.Name, proc.epoch, proc.startedAt, func(c context.Context) error {
+			return m.startBlock(c, dirName, manifest, stagingDir)
 		})
 	})
 
@@ -269,21 +316,26 @@ func (m *Manager) startBlock(ctx context.Context, dirName string, manifest Block
 	return nil
 }
 
-// RestartBlock restarts a block only if its current epoch matches expectedEpoch.
+// RestartBlock serializes restarts per block and restarts only if current epoch matches expectedEpoch.
 func (m *Manager) RestartBlock(ctx context.Context, name string, expectedEpoch uint64) error {
+	rmu := m.serviceRestartMu(name)
+	rmu.Lock()
+	defer rmu.Unlock()
+
 	m.mu.Lock()
 	if m.shutting {
 		m.mu.Unlock()
 		return errors.New("supervisor in shutdown")
 	}
 	proc, ok := m.blocks[name]
+	stagingDir := m.stagingDir
 	if !ok {
 		m.mu.Unlock()
 		return fmt.Errorf("blocco sconosciuto: %s", name)
 	}
 	if proc.epoch != expectedEpoch {
 		m.mu.Unlock()
-		return nil // Already restarted by another caller
+		return nil // Already restarted by watchdog or another caller
 	}
 	dirName := proc.dirName
 	manifest := proc.manifest
@@ -292,13 +344,17 @@ func (m *Manager) RestartBlock(ctx context.Context, name string, expectedEpoch u
 	m.logger.Warn("riavvio blocco richiesto per timeout/errore", "name", name, "epoch", expectedEpoch)
 	m.reg.SetBlockHealthy(name, false)
 	m.stopProcess(proc)
-	return m.startBlock(ctx, dirName, manifest)
+	return m.startBlock(ctx, dirName, manifest, stagingDir)
 }
 
 func (m *Manager) RestartIngest(ctx context.Context, expectedEpoch uint64, stagingDir string) error {
 	if m.cfg.ExternalIngestAddr != "" {
 		return nil
 	}
+	rmu := m.serviceRestartMu("rust-ingest")
+	rmu.Lock()
+	defer rmu.Unlock()
+
 	m.mu.Lock()
 	if m.shutting || m.ingest == nil {
 		m.mu.Unlock()
@@ -358,6 +414,21 @@ func (m *Manager) launchAndHandshake(ctx context.Context, name string, cmd *exec
 	}
 	_ = assignToJobObject(m.jobObj, cmd)
 
+	proc := &managedProcess{
+		name:      name,
+		cmd:       cmd,
+		stdinPipe: stdinPipe,
+		startedAt: time.Now(),
+		stopCh:    make(chan struct{}),
+		waitDone:  make(chan struct{}),
+	}
+
+	// Single owner of cmd.Wait(): eliminates double-Wait / ECHILD races.
+	go func() {
+		proc.waitErr = cmd.Wait()
+		close(proc.waitDone)
+	}()
+
 	// Drain stderr continuously to slog
 	go m.drainStream(name, "stderr", stderrPipe)
 
@@ -390,13 +461,6 @@ func (m *Manager) launchAndHandshake(ctx context.Context, name string, cmd *exec
 		}
 	}()
 
-	proc := &managedProcess{
-		name:      name,
-		cmd:       cmd,
-		stdinPipe: stdinPipe,
-		stopCh:    make(chan struct{}),
-	}
-
 	timer := time.NewTimer(15 * time.Second)
 	defer timer.Stop()
 
@@ -406,6 +470,9 @@ func (m *Manager) launchAndHandshake(ctx context.Context, name string, cmd *exec
 	case err := <-errCh:
 		m.stopProcess(proc)
 		return nil, readyHandshake{}, err
+	case <-proc.waitDone:
+		m.stopProcess(proc)
+		return nil, readyHandshake{}, fmt.Errorf("processo %s terminato prematuramente: %w", name, proc.waitErr)
 	case <-timer.C:
 		m.stopProcess(proc)
 		return nil, readyHandshake{}, fmt.Errorf("timeout handshake ready per %s", name)
@@ -416,7 +483,7 @@ func (m *Manager) launchAndHandshake(ctx context.Context, name string, cmd *exec
 }
 
 func (m *Manager) watchProcessExit(proc *managedProcess, onUnexpected func()) {
-	err := proc.cmd.Wait()
+	<-proc.waitDone
 	select {
 	case <-proc.stopCh:
 		return
@@ -430,25 +497,42 @@ func (m *Manager) watchProcessExit(proc *managedProcess, onUnexpected func()) {
 		return
 	}
 
-	m.logger.Error("processo figlio terminato inattesamente", "service", proc.name, "err", err)
+	m.logger.Error("processo figlio terminato inattesamente", "service", proc.name, "err", proc.waitErr)
 	if proc.conn != nil {
 		_ = proc.conn.Close()
 	}
 	onUnexpected()
 }
 
-func (m *Manager) handleUnexpectedExit(name string, restartFn func(context.Context) error) {
+func (m *Manager) handleUnexpectedExit(name string, deadEpoch uint64, startedAt time.Time, restartFn func(context.Context) error) {
+	rmu := m.serviceRestartMu(name)
+	rmu.Lock()
+	defer rmu.Unlock()
+
 	m.mu.Lock()
 	ctx := m.parentCtx
 	shutting := m.shutting
+	alreadyReplaced := false
+	if name == "rust-ingest" {
+		alreadyReplaced = m.ingest != nil && m.ingest.epoch != deadEpoch
+	} else if cur, ok := m.blocks[name]; ok {
+		alreadyReplaced = cur.epoch != deadEpoch
+	}
 	m.mu.Unlock()
-	if shutting || ctx == nil || ctx.Err() != nil {
+
+	if shutting || alreadyReplaced || ctx == nil || ctx.Err() != nil {
 		return
 	}
 
-	time.Sleep(300 * time.Millisecond)
+	delay := m.nextBackoff(name, time.Since(startedAt))
+	select {
+	case <-time.After(delay):
+	case <-ctx.Done():
+		return
+	}
+
 	if err := restartFn(ctx); err != nil {
-		m.logger.Error("auto-restart fallito", "service", name, "err", err)
+		m.logger.Error("auto-restart fallito", "service", name, "delay", delay, "err", err)
 	}
 }
 
@@ -456,11 +540,9 @@ func (m *Manager) stopProcess(proc *managedProcess) {
 	if proc == nil {
 		return
 	}
-	select {
-	case <-proc.stopCh:
-	default:
+	proc.stopOnce.Do(func() {
 		close(proc.stopCh)
-	}
+	})
 	if proc.conn != nil {
 		_ = proc.conn.Close()
 	}
@@ -469,16 +551,11 @@ func (m *Manager) stopProcess(proc *managedProcess) {
 	}
 	if proc.cmd != nil && proc.cmd.Process != nil {
 		terminateProcessGroup(proc.cmd)
-		done := make(chan struct{})
-		go func() {
-			_, _ = proc.cmd.Process.Wait()
-			close(done)
-		}()
 		select {
-		case <-done:
+		case <-proc.waitDone:
 		case <-time.After(2 * time.Second):
 			forceKillProcessGroup(proc.cmd)
-			<-done
+			<-proc.waitDone
 		}
 	}
 }
@@ -529,7 +606,7 @@ func (m *Manager) withInternalAuth(ctx context.Context) context.Context {
 }
 
 // resolvePythonCommand follows the precedence:
-// 1. Bundled python-build-standalone
+// 1. Bundled python-build-standalone (Windows/Linux/macOS .app Resources)
 // 2. Explicit python_bin in block.toml or block-local .venv
 // 3. Shared blocks/.venv
 // 4. uv run fallback
@@ -545,6 +622,9 @@ func (m *Manager) resolvePythonCommand(blockDir, manifestBin, pyModule string) (
 	bundledCandidates := []string{
 		filepath.Join(exeDir, "python", "bin", "python3"),
 		filepath.Join(exeDir, "python", "python.exe"),
+		filepath.Join(exeDir, "resources", "doc-puzzle", "python", "bin", "python3"),
+		filepath.Join(exeDir, "resources", "doc-puzzle", "python", "python.exe"),
+		filepath.Join(exeDir, "..", "Resources", "doc-puzzle", "python", "bin", "python3"),
 		filepath.Join(exeDir, "..", "resources", "doc-puzzle", "python", "bin", "python3"),
 		filepath.Join(exeDir, "..", "resources", "doc-puzzle", "python", "python.exe"),
 	}

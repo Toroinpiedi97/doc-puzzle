@@ -41,4 +41,4 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--port", type=int, default=0)
     args = parser.parse_args()
-    serve_block(MyCustomBlock(), port=args.port, max_workers=1)
+    serve_block(MyCustomBlock(), port=args.port)

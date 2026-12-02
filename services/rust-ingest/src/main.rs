@@ -15,7 +15,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::net::TcpListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, Semaphore};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::{transport::Server, Request, Response, Status};
 use tracing::{error, info, warn};
@@ -34,6 +34,7 @@ struct ReadyBanner {
 
 struct IngestServer {
     canonical_staging_dir: PathBuf,
+    concurrency_sem: Arc<Semaphore>,
 }
 
 #[tonic::async_trait]
@@ -42,6 +43,13 @@ impl IngestService for IngestServer {
         &self,
         request: Request<InspectAndPrepareRequest>,
     ) -> Result<Response<InspectAndPrepareResponse>, Status> {
+        let _permit = self
+            .concurrency_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| Status::unavailable("Servizio in chiusura"))?;
+
         let req = request.into_inner();
         let staging_dir = self.canonical_staging_dir.clone();
         let defaults = InspectionLimits::default();
@@ -177,9 +185,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let shutdown_notify = Arc::new(Notify::new());
     spawn_stdin_eof_watchdog(Arc::clone(&shutdown_notify));
 
+    let max_conc = std::env::var("DOC_PUZZLE_MAX_INGEST_CONCURRENCY")
+        .ok()
+        .and_then(|v| v.parse::<usize>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(8);
+
     let interceptor = make_auth_interceptor(cfg.internal_token);
     let ingest_svc = IngestServiceServer::new(IngestServer {
         canonical_staging_dir: cfg.staging_dir,
+        concurrency_sem: Arc::new(Semaphore::new(max_conc)),
     })
     .max_decoding_message_size(8 * 1024 * 1024)
     .max_encoding_message_size(8 * 1024 * 1024);

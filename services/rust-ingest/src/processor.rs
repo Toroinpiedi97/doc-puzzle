@@ -38,8 +38,8 @@ pub struct InspectionResult {
 }
 
 pub fn inspect_file(path: &Path, limits: &InspectionLimits) -> Result<InspectionResult, IngestError> {
-    let metadata = std::fs::metadata(path)?;
-    let size = metadata.len();
+    let file = File::open(path)?;
+    let size = file.metadata()?.len();
 
     if size == 0 || size > limits.max_bytes {
         return Err(IngestError::SizeViolation {
@@ -48,13 +48,21 @@ pub fn inspect_file(path: &Path, limits: &InspectionLimits) -> Result<Inspection
         });
     }
 
-    let file = File::open(path)?;
     let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut hasher = Sha256::new();
     let mut header_buf = [0u8; 8192];
 
-    let first_read = reader.read(&mut header_buf)?;
-    let detected_mime = infer::get(&header_buf[..first_read])
+    // Loop until header_buf is filled or EOF to avoid false MIME rejection on short reads.
+    let mut header_len = 0usize;
+    while header_len < header_buf.len() {
+        let n = reader.read(&mut header_buf[header_len..])?;
+        if n == 0 {
+            break;
+        }
+        header_len += n;
+    }
+
+    let detected_mime = infer::get(&header_buf[..header_len])
         .map(|k| k.mime_type().to_string())
         .ok_or_else(|| IngestError::UnsupportedMime("sconosciuto".into()))?;
 
@@ -62,7 +70,7 @@ pub fn inspect_file(path: &Path, limits: &InspectionLimits) -> Result<Inspection
         return Err(IngestError::UnsupportedMime(detected_mime));
     }
 
-    hasher.update(&header_buf[..first_read]);
+    hasher.update(&header_buf[..header_len]);
     let mut chunk = [0u8; 64 * 1024];
     loop {
         let n = reader.read(&mut chunk)?;
@@ -89,7 +97,8 @@ pub fn inspect_file(path: &Path, limits: &InspectionLimits) -> Result<Inspection
         });
     }
 
-    let dims = imagesize::size(path)
+    let dims = imagesize::blob_size(&header_buf[..header_len])
+        .or_else(|_| imagesize::size(path))
         .map_err(|e| IngestError::UnsupportedMime(format!("header immagine non valido: {e}")))?;
 
     let width = u32::try_from(dims.width).unwrap_or(u32::MAX);
@@ -122,7 +131,17 @@ fn inspect_pdf_safe(
     max_pages: u32,
     max_text_bytes: usize,
 ) -> Result<(u32, String, bool, bool), IngestError> {
-    let doc = lopdf::Document::load(path).map_err(|e| IngestError::PdfCorrupted(e.to_string()))?;
+    let path_for_lopdf = path.to_path_buf();
+    let doc_res = std::panic::catch_unwind(move || lopdf::Document::load(&path_for_lopdf));
+    let doc = match doc_res {
+        Ok(Ok(d)) => d,
+        Ok(Err(e)) => return Err(IngestError::PdfCorrupted(e.to_string())),
+        Err(_) => {
+            return Err(IngestError::PdfCorrupted(
+                "panic interno durante caricamento struttura PDF".into(),
+            ))
+        }
+    };
 
     if doc.is_encrypted() {
         return Err(IngestError::PdfEncrypted);

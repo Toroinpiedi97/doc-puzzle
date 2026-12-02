@@ -8,6 +8,7 @@ import signal
 import sys
 import threading
 from concurrent import futures
+from pathlib import Path
 from typing import Any
 
 import grpc
@@ -41,8 +42,9 @@ class InternalTokenInterceptor(grpc.ServerInterceptor):
 
 
 class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
-    def __init__(self, block: BaseExtractionBlock[Any]) -> None:
+    def __init__(self, block: BaseExtractionBlock[Any], staging_dir: Path | None = None) -> None:
         self._block = block
+        self._staging_dir = staging_dir.resolve() if staging_dir else None
 
     def Describe(self, request: pb.DescribeRequest, context: grpc.ServicerContext) -> pb.DescribeResponse:
         schema = self._block.output_model.model_json_schema(mode="serialization")
@@ -67,6 +69,19 @@ class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
 
         try:
             file_path = resolve_file_uri(request.file_uri)
+            if self._staging_dir is not None:
+                resolved = file_path.resolve(strict=True)
+                if not resolved.is_relative_to(self._staging_dir):
+                    return pb.ExtractResponse(
+                        block_name=self._block.name,
+                        error=pb.DomainError(
+                            kind=pb.ERROR_KIND_SECURITY,
+                            code="BLOCK_PATH_OUTSIDE_STAGING",
+                            message="Percorso file esterno alla directory di staging autorizzata",
+                        ),
+                    )
+                file_path = resolved
+
             ctx = BlockContext(
                 job_id=request.job_id,
                 file_uri=request.file_uri,
@@ -148,8 +163,9 @@ def _start_stdin_eof_watchdog(server: grpc.Server) -> None:
         except Exception:
             pass
         logger.info("Stdin EOF rilevato, arresto blocco...")
-        server.stop(grace=1.0).wait(timeout=2.0)
-        os._exit(0)
+        evt = server.stop(grace=1.0)
+        if not evt.wait(timeout=2.0):
+            os._exit(0)
 
     t = threading.Thread(target=_watch, name="stdin-eof-watchdog", daemon=True)
     t.start()
@@ -158,24 +174,32 @@ def _start_stdin_eof_watchdog(server: grpc.Server) -> None:
 def serve_block(
     block: BaseExtractionBlock[Any],
     port: int = 0,
-    max_workers: int = 1,
+    max_workers: int | None = None,
     max_concurrent_rpcs: int | None = None,
 ) -> None:
     _configure_stderr_logging()
+
+    env_conc_raw = os.environ.get("DOC_PUZZLE_MAX_CONCURRENCY", "").strip()
+    env_conc = int(env_conc_raw) if env_conc_raw.isdigit() and int(env_conc_raw) > 0 else 1
+    effective_workers = max_workers if max_workers is not None else env_conc
+    effective_rpcs = max_concurrent_rpcs if max_concurrent_rpcs is not None else effective_workers
+
+    staging_env = os.environ.get("DOC_PUZZLE_STAGING_DIR", "").strip()
+    staging_dir = Path(staging_env) if staging_env else None
 
     internal_token = os.environ.get("DOC_PUZZLE_INTERNAL_TOKEN", "").strip() or None
     interceptors = [InternalTokenInterceptor(internal_token)] if internal_token else []
 
     server = grpc.server(
-        futures.ThreadPoolExecutor(max_workers=max_workers),
+        futures.ThreadPoolExecutor(max_workers=effective_workers),
         interceptors=interceptors,
-        maximum_concurrent_rpcs=max_concurrent_rpcs or max_workers,
+        maximum_concurrent_rpcs=effective_rpcs,
         options=[
             ("grpc.max_receive_message_length", 8 * 1024 * 1024),
             ("grpc.max_send_message_length", 8 * 1024 * 1024),
         ],
     )
-    pb_grpc.add_ExtractionBlockServiceServicer_to_server(BlockServicer(block), server)
+    pb_grpc.add_ExtractionBlockServiceServicer_to_server(BlockServicer(block, staging_dir=staging_dir), server)
 
     health_servicer = health.HealthServicer()
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
@@ -192,11 +216,12 @@ def serve_block(
     server.start()
     _start_stdin_eof_watchdog(server)
 
-    def _handle_signal(_signum: int, _frame: Any) -> None:
-        server.stop(grace=1.0)
+    if threading.current_thread() is threading.main_thread():
+        def _handle_signal(_signum: int, _frame: Any) -> None:
+            server.stop(grace=1.0)
 
-    signal.signal(signal.SIGTERM, _handle_signal)
-    signal.signal(signal.SIGINT, _handle_signal)
+        signal.signal(signal.SIGTERM, _handle_signal)
+        signal.signal(signal.SIGINT, _handle_signal)
 
     ready_payload = {
         "puzzle_ready": True,
@@ -208,5 +233,10 @@ def serve_block(
     sys.stdout.write(json.dumps(ready_payload) + "\n")
     sys.stdout.flush()
 
-    logger.info("Blocco '%s' in ascolto su 127.0.0.1:%d", block.name, bound_port)
+    logger.info(
+        "Blocco '%s' in ascolto su 127.0.0.1:%d (workers=%d)",
+        block.name,
+        bound_port,
+        effective_workers,
+    )
     server.wait_for_termination()

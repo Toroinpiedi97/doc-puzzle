@@ -38,7 +38,7 @@ python3 packaging/build_desktop_bundle.py \
 L'app Tauri avvia `doc-puzzle` con:
 
 ```text
---mode sidecar --runtime-file <app_data_dir>/doc-puzzle-runtime.json
+--mode sidecar --watch-stdin --runtime-file <app_data_dir>/doc-puzzle-runtime.json
 ```
 
 `doc-puzzle` stampa una riga JSON su `stdout`:

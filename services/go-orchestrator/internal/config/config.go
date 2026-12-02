@@ -44,6 +44,7 @@ type Config struct {
 	BlockTimeout       time.Duration `toml:"block_timeout"`
 	EventTTL           time.Duration `toml:"event_ttl"`
 	QuarantineTTL      time.Duration `toml:"quarantine_ttl"`
+	WatchStdin         bool          `toml:"watch_stdin"`
 	InternalToken      string        `toml:"-"`
 }
 
@@ -89,6 +90,7 @@ func Load(args []string) (Config, error) {
 	var stagingDir string
 	var rustIngestBin string
 	var externalIngest string
+	var watchStdin bool
 
 	fs.StringVar(&configFile, "config", "", "Path to optional TOML config file")
 	fs.StringVar(&modeStr, "mode", "", "Engine mode: sidecar | daemon")
@@ -98,9 +100,13 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&stagingDir, "staging-dir", "", "Base path for staging directory")
 	fs.StringVar(&rustIngestBin, "rust-ingest-bin", "", "Path to rust-ingest binary")
 	fs.StringVar(&externalIngest, "ingest-addr", "", "External rust-ingest gRPC address")
+	fs.BoolVar(&watchStdin, "watch-stdin", false, "Exit cleanly when stdin reaches EOF (recommended for Tauri sidecar)")
 
 	if err := fs.Parse(args); err != nil {
 		return cfg, err
+	}
+	if watchStdin {
+		cfg.WatchStdin = true
 	}
 
 	if configFile != "" {
@@ -257,6 +263,8 @@ func resolveDefaultBlocksDir() string {
 	exeDir := filepath.Dir(exe)
 	candidates := []string{
 		filepath.Join(exeDir, "blocks"),
+		filepath.Join(exeDir, "resources", "doc-puzzle", "blocks"),
+		filepath.Join(exeDir, "..", "Resources", "doc-puzzle", "blocks"),
 		filepath.Join(exeDir, "..", "resources", "doc-puzzle", "blocks"),
 		"blocks",
 		filepath.Join("..", "..", "blocks"),

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"google.golang.org/grpc/metadata"
@@ -71,12 +72,22 @@ type JobResult struct {
 	Confidence float32
 }
 
-func (r *Runner) Execute(ctx context.Context, in JobInput) (*JobResult, error) {
-	// 1. Bounded queue check (immediate 503 if saturated)
+// TryAcquireQueue reserves a bounded queue slot before uploading/spawning work.
+func (r *Runner) TryAcquireQueue() (func(), bool) {
 	select {
 	case r.queueSem <- struct{}{}:
-		defer func() { <-r.queueSem }()
+		var once sync.Once
+		return func() {
+			once.Do(func() { <-r.queueSem })
+		}, true
 	default:
+		return nil, false
+	}
+}
+
+func (r *Runner) Execute(ctx context.Context, in JobInput) (*JobResult, error) {
+	releaseQueue, ok := r.TryAcquireQueue()
+	if !ok {
 		return nil, &PipelineError{
 			Stage:     "queue",
 			Kind:      pb.ErrorKind_ERROR_KIND_TRANSIENT,
@@ -85,8 +96,14 @@ func (r *Runner) Execute(ctx context.Context, in JobInput) (*JobResult, error) {
 			Retryable: true,
 		}
 	}
+	defer releaseQueue()
+	return r.ExecuteWithQueueSlot(ctx, in, nil)
+}
 
-	// 2. Validate block exists before acquiring heavy resources
+// ExecuteWithQueueSlot runs a job whose queue slot was already reserved via TryAcquireQueue.
+// JobTimeout starts strictly after acquiring the global concurrency slot.
+func (r *Runner) ExecuteWithQueueSlot(ctx context.Context, in JobInput, onStart func()) (*JobResult, error) {
+	// 1. Validate block exists before acquiring heavy resources
 	blockEntry, exists := r.reg.Get(in.BlockName)
 	if !exists {
 		return nil, &PipelineError{
@@ -98,7 +115,7 @@ func (r *Runner) Execute(ctx context.Context, in JobInput) (*JobResult, error) {
 		}
 	}
 
-	// 3. Global concurrency slot
+	// 2. Global concurrency slot
 	select {
 	case r.globalSem <- struct{}{}:
 		defer func() { <-r.globalSem }()
@@ -106,8 +123,20 @@ func (r *Runner) Execute(ctx context.Context, in JobInput) (*JobResult, error) {
 		return nil, r.mapContextErr("queue", ctx.Err())
 	}
 
+	if onStart != nil {
+		onStart()
+	}
+
+	// 3. Start JobTimeout AFTER acquiring concurrency slot (respecting parent cancel/deadline)
+	execCtx := ctx
+	var cancelExec context.CancelFunc
+	if r.cfg.JobTimeout > 0 {
+		execCtx, cancelExec = context.WithTimeout(ctx, r.cfg.JobTimeout)
+		defer cancelExec()
+	}
+
 	// 4. Stage 1: Rust Ingest (max 1 attempt if DeadlineExceeded)
-	inspectResp, err := r.runIngest(ctx, in)
+	inspectResp, err := r.runIngest(execCtx, in)
 	if err != nil {
 		return nil, err
 	}
@@ -139,12 +168,12 @@ func (r *Runner) Execute(ctx context.Context, in JobInput) (*JobResult, error) {
 	select {
 	case blockSem <- struct{}{}:
 		defer func() { <-blockSem }()
-	case <-ctx.Done():
-		return nil, r.mapContextErr("block_queue", ctx.Err())
+	case <-execCtx.Done():
+		return nil, r.mapContextErr("block_queue", execCtx.Err())
 	}
 
 	// 8. Stage 2: Python Extraction Block with atomic epoch lookup & crash/timeout recovery
-	extractResp, err := r.runBlock(ctx, in, blockEntry, inspectResp)
+	extractResp, err := r.runBlock(execCtx, in, blockEntry, inspectResp)
 	if err != nil {
 		return nil, err
 	}

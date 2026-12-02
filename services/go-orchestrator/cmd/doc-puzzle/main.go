@@ -113,6 +113,20 @@ func run() error {
 		close(errCh)
 	}()
 
+	if cfg.WatchStdin {
+		go func() {
+			buf := make([]byte, 64)
+			for {
+				_, readErr := os.Stdin.Read(buf)
+				if readErr != nil {
+					logger.Info("Stdin EOF rilevato su doc-puzzle, avvio shutdown...")
+					stop()
+					return
+				}
+			}
+		}()
+	}
+
 	select {
 	case <-ctx.Done():
 		logger.Info("Shutdown Doc-Puzzle in corso...")

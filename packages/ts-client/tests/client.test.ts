@@ -95,4 +95,45 @@ describe("DocPuzzleClient", () => {
       client.submitJob({ file: new Blob([]), blockName: "swiss_qr_v1" }),
     ).rejects.toBeInstanceOf(DocPuzzleError);
   });
+
+  it("classifies parsePayload failures as non-retryable SCHEMA_VALIDATION_FAILED and handles CRLF SSE", async () => {
+    let calls = 0;
+    const fetchMock: typeof fetch = async () => {
+      calls += 1;
+      const encoder = new TextEncoder();
+      const stream = new ReadableStream({
+        start(controller) {
+          controller.enqueue(
+            encoder.encode(
+              'id: 1\r\nevent: job_event\r\ndata: {"job_id":"j-crlf","seq":1,"status":"COMPLETED","payload":{"bad":true},"confidence":1,"timestamp":"2026-01-01T00:00:00Z"}\r\n\r\n',
+            ),
+          );
+          controller.close();
+        },
+      });
+      return new Response(stream, { status: 200, headers: { "Content-Type": "text/event-stream" } });
+    };
+
+    const client = new DocPuzzleClient({
+      baseUrl: "http://127.0.0.1:8080",
+      fetchImpl: fetchMock,
+      maxReconnectAttempts: 3,
+    });
+
+    try {
+      await client.watchJob({
+        jobId: "j-crlf",
+        parsePayload: () => {
+          throw new Error("zod invalid");
+        },
+      });
+      expect.unreachable("should have thrown SCHEMA_VALIDATION_FAILED");
+    } catch (err) {
+      expect(err).toBeInstanceOf(DocPuzzleError);
+      const dpe = err as DocPuzzleError;
+      expect(dpe.code).toBe("SCHEMA_VALIDATION_FAILED");
+      expect(dpe.retryable).toBe(false);
+      expect(calls).toBe(1); // Must NOT retry on deterministic schema error
+    }
+  });
 });

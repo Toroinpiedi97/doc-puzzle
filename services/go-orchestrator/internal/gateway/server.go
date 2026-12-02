@@ -140,8 +140,17 @@ func (s *Server) handleBlockSchema(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleExtractSync(w http.ResponseWriter, r *http.Request) {
+	releaseQueue, ok := s.runner.TryAcquireQueue()
+	if !ok {
+		w.Header().Set("Retry-After", "2")
+		writeJSONError(w, http.StatusServiceUnavailable, "QUEUE_FULL", "Coda di elaborazione piena, riprovare tra poco", true)
+		return
+	}
+	defer releaseQueue()
+
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
+	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 
 	jobID := uuid.NewString()
 	blockName, hints, stagingPath, err := s.readMultipartUpload(w, r, jobID)
@@ -155,19 +164,12 @@ func (s *Server) handleExtractSync(w http.ResponseWriter, r *http.Request) {
 		}
 	}()
 
-	jobTimeout := s.cfg.JobTimeout
-	if jobTimeout <= 0 {
-		jobTimeout = 2 * time.Minute
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), jobTimeout)
-	defer cancel()
-
-	res, execErr := s.runner.Execute(ctx, pipeline.JobInput{
+	res, execErr := s.runner.ExecuteWithQueueSlot(r.Context(), pipeline.JobInput{
 		JobID:     jobID,
 		FileURI:   staging.FileURI(stagingPath),
 		BlockName: blockName,
 		Hints:     hints,
-	})
+	}, nil)
 	if execErr != nil {
 		if r.Context().Err() != nil {
 			return // Client disconnected
@@ -192,39 +194,51 @@ func (s *Server) handleExtractSync(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
-	rc := http.NewResponseController(w)
-	_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
-
 	ownerID := auth.OwnerIDFromContext(r.Context())
 	idemKey := strings.TrimSpace(r.Header.Get("Idempotency-Key"))
+	jobID := uuid.NewString()
+
 	if idemKey != "" {
-		if existingID, ok := s.lookupIdempotency(ownerID, idemKey); ok {
+		if existingID, existed := s.reserveIdempotency(ownerID, idemKey, jobID); existed {
 			writeJSON(w, http.StatusAccepted, map[string]string{"job_id": existingID})
 			return
 		}
 	}
 
-	jobID := uuid.NewString()
+	releaseIdemOnErr := func() {
+		if idemKey != "" {
+			s.releaseIdempotency(ownerID, idemKey, jobID)
+		}
+	}
+
+	releaseQueue, ok := s.runner.TryAcquireQueue()
+	if !ok {
+		releaseIdemOnErr()
+		w.Header().Set("Retry-After", "2")
+		writeJSONError(w, http.StatusServiceUnavailable, "QUEUE_FULL", "Coda di elaborazione piena, riprovare tra poco", true)
+		return
+	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
 	blockName, hints, stagingPath, err := s.readMultipartUpload(w, r, jobID)
+	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
+		releaseQueue()
+		releaseIdemOnErr()
 		writeUploadError(w, err)
 		return
 	}
 
-	jobTimeout := s.cfg.JobTimeout
-	if jobTimeout <= 0 {
-		jobTimeout = 2 * time.Minute
-	}
-	jobCtx, cancel := context.WithTimeout(context.Background(), jobTimeout)
+	// Execution timeout starts inside Runner after acquiring concurrency slot; cancel is for DELETE /v1/jobs/{id}.
+	jobCtx, cancel := context.WithCancel(context.Background())
 	s.broker.CreateJob(jobID, ownerID, cancel)
-	if idemKey != "" {
-		s.saveIdempotency(ownerID, idemKey, jobID)
-	}
 	s.broker.Publish(JobEvent{JobID: jobID, Status: StatusQueued, BlockName: blockName})
 
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
+		defer releaseQueue()
 		defer cancel()
 		defer func() {
 			if remErr := staging.SafeRemove(stagingPath); remErr != nil {
@@ -232,12 +246,13 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 
-		s.broker.Publish(JobEvent{JobID: jobID, Status: StatusProcessing, BlockName: blockName})
-		res, execErr := s.runner.Execute(jobCtx, pipeline.JobInput{
+		res, execErr := s.runner.ExecuteWithQueueSlot(jobCtx, pipeline.JobInput{
 			JobID:     jobID,
 			FileURI:   staging.FileURI(stagingPath),
 			BlockName: blockName,
 			Hints:     hints,
+		}, func() {
+			s.broker.Publish(JobEvent{JobID: jobID, Status: StatusProcessing, BlockName: blockName})
 		})
 		if execErr != nil {
 			code, msg, retryable := sanitizeError(execErr)
@@ -336,6 +351,10 @@ func (s *Server) handleJobStreamSSE(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "Streaming non supportato", false)
 		return
 	}
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetReadDeadline(time.Time{})
+	_ = rc.SetWriteDeadline(time.Time{})
 
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -516,35 +535,32 @@ func (s *Server) readMultipartUpload(w http.ResponseWriter, r *http.Request, job
 	return blockName, hints, stagingPath, nil
 }
 
-func (s *Server) lookupIdempotency(ownerID, key string) (string, bool) {
+func (s *Server) reserveIdempotency(ownerID, key, jobID string) (string, bool) {
 	k := ownerID + ":" + key
 	now := time.Now()
 	s.idemMu.Lock()
 	defer s.idemMu.Unlock()
-	rec, ok := s.idemKeys[k]
-	if !ok {
-		return "", false
-	}
-	if now.After(rec.expiresAt) {
-		delete(s.idemKeys, k)
-		return "", false
-	}
-	return rec.jobID, true
-}
-
-func (s *Server) saveIdempotency(ownerID, key, jobID string) {
-	k := ownerID + ":" + key
-	now := time.Now()
-	s.idemMu.Lock()
 	for ek, ev := range s.idemKeys {
 		if now.After(ev.expiresAt) {
 			delete(s.idemKeys, ek)
 		}
 	}
+	if rec, ok := s.idemKeys[k]; ok {
+		return rec.jobID, true
+	}
 	s.idemKeys[k] = idempotencyRecord{
 		jobID:     jobID,
 		ownerID:   ownerID,
 		expiresAt: now.Add(10 * time.Minute),
+	}
+	return jobID, false
+}
+
+func (s *Server) releaseIdempotency(ownerID, key, jobID string) {
+	k := ownerID + ":" + key
+	s.idemMu.Lock()
+	if rec, ok := s.idemKeys[k]; ok && rec.jobID == jobID {
+		delete(s.idemKeys, k)
 	}
 	s.idemMu.Unlock()
 }

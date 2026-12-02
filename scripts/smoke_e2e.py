@@ -125,6 +125,7 @@ def main() -> int:
             str(GO_BIN),
             "--mode",
             "sidecar",
+            "--watch-stdin",
             "--runtime-file",
             str(runtime_file),
             "--blocks-dir",
@@ -135,8 +136,8 @@ def main() -> int:
             str(RUST_BIN),
         ]
 
-        print("+ Starting doc-puzzle sidecar...", flush=True)
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        print("+ Starting doc-puzzle sidecar (--watch-stdin)...", flush=True)
+        proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
             assert proc.stdout is not None
             ready_line = proc.stdout.readline()
@@ -269,15 +270,21 @@ def main() -> int:
                 print("  -> Fault injection recovery OK", flush=True)
 
         finally:
-            proc.terminate()
+            if proc.stdin:
+                proc.stdin.close()
             try:
                 proc.wait(timeout=8)
             except subprocess.TimeoutExpired:
-                proc.kill()
-                proc.wait()
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
 
+        assert proc.returncode == 0, f"Expected clean exit 0 on stdin EOF, got {proc.returncode}"
         assert not runtime_file.exists(), "runtime.json was not cleaned up on shutdown"
-        print("OK: All E2E smoke + fault-injection checks passed!", flush=True)
+        print("OK: All E2E smoke + fault-injection + stdin-EOF shutdown checks passed!", flush=True)
     return 0
 
 

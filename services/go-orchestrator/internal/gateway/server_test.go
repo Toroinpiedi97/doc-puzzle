@@ -212,3 +212,57 @@ func TestGatewayDeleteCancelsRunningJob(t *testing.T) {
 		t.Fatalf("expected CANCELED status after DELETE, got %s", snap.Status)
 	}
 }
+
+func TestGatewayQueueFullReturns503Immediately(t *testing.T) {
+	cfg := config.Default()
+	cfg.AuthTokens = []string{"tok-a"}
+	cfg.AllowedHosts = []string{"127.0.0.1", "localhost"}
+	cfg.MaxQueueDepth = 1
+	cfg.MaxConcurrency = 1
+
+	stg, err := staging.Init(t.TempDir())
+	if err != nil {
+		t.Fatalf("staging init: %v", err)
+	}
+	reg := registry.New()
+	reg.SetIngest(&mockIngest{mime: "image/png"}, nil, 1001)
+	reg.UpsertBlock(registry.BlockDescriptor{
+		Name:             "swiss_qr_v1",
+		Version:          "1.0.0",
+		SupportedMimes:   []string{"image/png"},
+		MaxConcurrency:   1,
+		OutputJSONSchema: json.RawMessage(`{"type":"object"}`),
+	}, &mockBlock{delay: 250 * time.Millisecond}, nil, 1002)
+
+	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelError}))
+	runner := pipeline.NewRunner(cfg, reg, nil, stg.Dir(), logger)
+	guard := auth.NewGuard(cfg.AuthTokens, cfg.AllowedHosts, cfg.AllowedOrigins)
+	srv := NewServer(cfg, reg, runner, stg, guard, logger)
+	defer srv.Close()
+	handler := srv.Routes()
+
+	b1, ct1 := buildMultipartBody(t, "swiss_qr_v1", []byte("one"))
+	r1 := httptest.NewRequest(http.MethodPost, "/v1/jobs", &b1)
+	r1.Host = "127.0.0.1:8080"
+	r1.Header.Set("Authorization", "Bearer tok-a")
+	r1.Header.Set("Content-Type", ct1)
+	rec1 := httptest.NewRecorder()
+	handler.ServeHTTP(rec1, r1)
+	if rec1.Code != http.StatusAccepted {
+		t.Fatalf("expected 202 for first job, got %d", rec1.Code)
+	}
+
+	b2, ct2 := buildMultipartBody(t, "swiss_qr_v1", []byte("two"))
+	r2 := httptest.NewRequest(http.MethodPost, "/v1/jobs", &b2)
+	r2.Host = "127.0.0.1:8080"
+	r2.Header.Set("Authorization", "Bearer tok-a")
+	r2.Header.Set("Content-Type", ct2)
+	rec2 := httptest.NewRecorder()
+	handler.ServeHTTP(rec2, r2)
+	if rec2.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected immediate 503 when queue is full, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	if rec2.Header().Get("Retry-After") == "" {
+		t.Fatal("expected Retry-After header on 503")
+	}
+}

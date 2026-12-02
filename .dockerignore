@@ -1,0 +1,14 @@
+.git
+.github
+**/target
+**/.venv
+**/node_modules
+**/__pycache__
+**/.pytest_cache
+services/go-orchestrator/bin
+packages/ts-client/dist
+packaging/dist
+tmp_staging
+doc-puzzle-staging
+*.log
+.env
