@@ -1,0 +1,74 @@
+version: '3'
+
+tasks:
+  proto:
+    desc: Lint Protobuf contract and generate Go + Python stubs
+    cmds:
+      - uv run python scripts/gen_proto.py
+
+  proto:check:
+    desc: Verify Protobuf lint and stub drift (used in CI)
+    cmds:
+      - uv run python scripts/gen_proto.py --check
+
+  schemas:
+    desc: Export JSON Schemas and generate TypeScript block types
+    cmds:
+      - uv run python scripts/export_schemas.py
+
+  schemas:check:
+    desc: Verify JSON Schema and TypeScript type drift (used in CI)
+    cmds:
+      - uv run python scripts/export_schemas.py --check
+
+  build:rust:
+    dir: services/rust-ingest
+    cmds:
+      - cargo build --release
+
+  build:go:
+    dir: services/go-orchestrator
+    cmds:
+      - go build -o bin/doc-puzzle ./cmd/doc-puzzle
+
+  build:ts:
+    dir: packages/ts-client
+    cmds:
+      - pnpm build
+
+  build:
+    desc: Build all engine components
+    deps: [build:rust, build:go, build:ts]
+
+  test:rust:
+    dir: services/rust-ingest
+    cmds:
+      - cargo test -- --nocapture
+
+  test:go:
+    dir: services/go-orchestrator
+    cmds:
+      - go test -race -v ./...
+
+  test:python:
+    dir: blocks
+    cmds:
+      - uv run pytest -v
+
+  test:ts:
+    dir: packages/ts-client
+    cmds:
+      - pnpm test
+
+  test:
+    desc: Run all unit and integration tests
+    cmds:
+      - task: test:rust
+      - task: test:python
+      - task: test:go
+      - task: test:ts
+
+  smoke:
+    desc: Run cross-OS end-to-end smoke + fault-injection suite
+    cmds:
+      - uv run python scripts/smoke_e2e.py

@@ -1,0 +1,12 @@
+version: v2
+plugins:
+  - remote: buf.build/protocolbuffers/go:v1.36.0
+    out: services/go-orchestrator/gen
+    opt: paths=source_relative
+  - remote: buf.build/grpc/go:v1.5.1
+    out: services/go-orchestrator/gen
+    opt: paths=source_relative
+  - remote: buf.build/protocolbuffers/python:v29.1
+    out: blocks/gen
+  - remote: buf.build/grpc/python:v1.68.1
+    out: blocks/gen

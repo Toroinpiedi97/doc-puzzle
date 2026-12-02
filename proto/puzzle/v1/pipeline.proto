@@ -1,0 +1,76 @@
+syntax = "proto3";
+
+package puzzle.v1;
+
+option go_package = "doc-puzzle/gen/puzzle/v1;puzzlev1";
+
+enum ErrorKind {
+  ERROR_KIND_UNSPECIFIED = 0;
+  ERROR_KIND_INVALID_FILE = 1;      // Fatal: corrupted, empty, encrypted, or unsupported MIME
+  ERROR_KIND_LIMIT_EXCEEDED = 2;    // Fatal: exceeds max bytes, pixels, or pages
+  ERROR_KIND_EXTRACTION_SCHEMA = 3; // Fatal: block output failed Pydantic schema validation
+  ERROR_KIND_TRANSIENT = 4;         // Retryable: timeout or transient I/O error
+  ERROR_KIND_INTERNAL = 5;          // Fatal: unexpected internal failure
+  ERROR_KIND_SECURITY = 6;          // Fatal: path containment violation or auth failure
+}
+
+message DomainError {
+  ErrorKind kind = 1;
+  string code = 2;
+  string message = 3;
+}
+
+service IngestService {
+  rpc InspectAndPrepare(InspectAndPrepareRequest) returns (InspectAndPrepareResponse);
+}
+
+message InspectAndPrepareRequest {
+  string job_id = 1;
+  string file_uri = 2;        // e.g. "file:///abs/path/to/staging/job-xxx.bin"
+  uint64 max_bytes = 3;
+  uint32 max_pages = 4;       // default 100
+  uint64 max_pixels = 5;      // default 50_000_000 (anti-decompression bomb)
+  uint32 max_text_bytes = 6;  // default 524_288 (512 KiB)
+}
+
+message InspectAndPrepareResponse {
+  string sha256 = 1;
+  string detected_mime = 2;
+  string extracted_text = 3;
+  bool text_truncated = 4;
+  bool requires_ocr = 5;
+  uint32 page_count = 6;
+  uint32 image_width = 7;
+  uint32 image_height = 8;
+  DomainError error = 9;
+}
+
+service ExtractionBlockService {
+  rpc Describe(DescribeRequest) returns (DescribeResponse);
+  rpc Extract(ExtractRequest) returns (ExtractResponse);
+}
+
+message DescribeRequest {}
+
+message DescribeResponse {
+  string name = 1;
+  string version = 2;
+  string description = 3;
+  repeated string supported_mimes = 4;
+  string output_json_schema = 5; // Auto-generated via Pydantic model_json_schema(mode="serialization")
+}
+
+message ExtractRequest {
+  string job_id = 1;
+  string file_uri = 2;
+  string detected_mime = 3;
+  string pre_extracted_text = 4;
+  map<string, string> hints = 5;
+}
+
+message ExtractResponse {
+  string block_name = 1;
+  string payload_json = 2;
+  float confidence = 3;
+  DomainError error = 4;
+}
