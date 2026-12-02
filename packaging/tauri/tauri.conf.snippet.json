@@ -1,0 +1,16 @@
+{
+  "bundle": {
+    "externalBin": [
+      "binaries/doc-puzzle",
+      "binaries/rust-ingest"
+    ],
+    "resources": {
+      "resources/doc-puzzle/**": "doc-puzzle/"
+    }
+  },
+  "app": {
+    "security": {
+      "csp": "default-src 'self'; connect-src 'self' http://127.0.0.1:*; img-src 'self' asset: blob: data:"
+    }
+  }
+}
