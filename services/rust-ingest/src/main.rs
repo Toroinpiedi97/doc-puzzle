@@ -74,6 +74,7 @@ impl IngestService for IngestServer {
             } else {
                 req.max_text_bytes as usize
             },
+            skip_text_extraction: req.skip_text_extraction,
         };
 
         let file_uri = req.file_uri.clone();

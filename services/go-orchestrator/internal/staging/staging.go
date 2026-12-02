@@ -1,11 +1,16 @@
 package staging
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync"
 )
 
 const (
@@ -13,16 +18,22 @@ const (
 	MarkerFile = ".doc-puzzle-staging-marker"
 )
 
+var copyBufPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 128*1024) // 128 KiB reusable buffer
+		return &buf
+	},
+}
+
 type Manager struct {
 	dir string
 }
 
 // Init creates a dedicated subdirectory `<baseDir>/doc-puzzle-staging` with a marker file.
-// If the marker already exists from a previous run, only orphaned `job-*.bin` regular files
-// are removed, keeping any unrelated files untouched.
+// On Linux, when baseDir is empty and /dev/shm is writable, /dev/shm (RAM tmpfs) is preferred.
 func Init(baseDir string) (*Manager, error) {
 	if strings.TrimSpace(baseDir) == "" {
-		baseDir = os.TempDir()
+		baseDir = defaultStagingBaseDir()
 	}
 
 	absBase, err := filepath.Abs(baseDir)
@@ -51,6 +62,20 @@ func Init(baseDir string) (*Manager, error) {
 	return &Manager{dir: dir}, nil
 }
 
+func defaultStagingBaseDir() string {
+	if runtime.GOOS == "linux" {
+		if info, err := os.Stat("/dev/shm"); err == nil && info.IsDir() {
+			if f, err := os.CreateTemp("/dev/shm", ".dp-probe-*"); err == nil {
+				name := f.Name()
+				_ = f.Close()
+				_ = os.Remove(name)
+				return "/dev/shm"
+			}
+		}
+	}
+	return os.TempDir()
+}
+
 func (m *Manager) Dir() string {
 	return m.dir
 }
@@ -61,6 +86,22 @@ func (m *Manager) CreateJobTemp(jobID string) (*os.File, string, error) {
 		return nil, "", err
 	}
 	return f, f.Name(), nil
+}
+
+// CopyAndHash streams src to dst using a pooled 128 KiB buffer while computing SHA-256 in a single pass.
+func CopyAndHash(dst io.Writer, src io.Reader, limit int64) (int64, string, error) {
+	bufPtr := copyBufPool.Get().(*[]byte)
+	defer copyBufPool.Put(bufPtr)
+
+	h := sha256.New()
+	limited := io.LimitReader(src, limit)
+	tee := io.TeeReader(limited, h)
+
+	n, err := io.CopyBuffer(dst, tee, *bufPtr)
+	if err != nil {
+		return n, "", err
+	}
+	return n, hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // SealReadOnly sets 0400 permissions on staged files before Rust/Python read them.

@@ -18,12 +18,25 @@ paths:
           description: Engine process is alive
   /v1/health:
     get:
-      summary: Detailed health status for rust-ingest and all Python blocks
+      summary: Detailed health status for rust-ingest and all Python block replicas
       responses:
         "200":
           description: All components healthy
         "503":
           description: One or more components degraded
+  /v1/metrics:
+    get:
+      summary: Stage latency percentiles (p50/p95/p99), cache hit ratio, and worker metrics (JSON or ?format=prometheus)
+      parameters:
+        - name: format
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [json, prometheus]
+      responses:
+        "200":
+          description: Metrics snapshot
   /v1/openapi.yaml:
     get:
       summary: Retrieve live OpenAPI 3.1 specification

@@ -16,11 +16,23 @@ export interface JobProgressEvent extends BaseJobEvent {
   status: "QUEUED" | "PROCESSING";
 }
 
+export interface StageTimings {
+  upload_ms?: number;
+  queue_wait_ms: number;
+  ingest_ms: number;
+  block_wait_ms: number;
+  extract_ms: number;
+  total_ms: number;
+  cache_hit: boolean;
+  coalesced?: boolean;
+}
+
 export interface JobCompletedEvent<TPayload> extends BaseJobEvent {
   status: "COMPLETED";
   sha256?: string;
   payload: TPayload;
   confidence: number;
+  timings?: StageTimings;
 }
 
 export interface JobFailedEvent extends BaseJobEvent {
@@ -46,6 +58,7 @@ export interface SyncExtractResponse<TPayload = unknown> {
   mime: string;
   payload: TPayload;
   confidence: number;
+  timings?: StageTimings;
 }
 
 export interface BlockDescriptor {
@@ -54,6 +67,9 @@ export interface BlockDescriptor {
   description: string;
   supported_mimes: string[];
   max_concurrency: number;
+  replicas: number;
+  healthy_replicas: number;
+  needs_text: boolean;
   healthy: boolean;
   output_json_schema: Record<string, unknown>;
 }

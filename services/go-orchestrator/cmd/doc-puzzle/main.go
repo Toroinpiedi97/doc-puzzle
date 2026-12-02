@@ -16,6 +16,7 @@ import (
 	"doc-puzzle/internal/auth"
 	"doc-puzzle/internal/config"
 	"doc-puzzle/internal/gateway"
+	"doc-puzzle/internal/metrics"
 	"doc-puzzle/internal/pipeline"
 	"doc-puzzle/internal/registry"
 	"doc-puzzle/internal/staging"
@@ -51,8 +52,9 @@ func run() error {
 		return fmt.Errorf("staging: %w", err)
 	}
 
+	mc := metrics.NewCollector()
 	reg := registry.New()
-	sup, err := supervisor.NewManager(cfg, reg, logger)
+	sup, err := supervisor.NewManagerWithMetrics(cfg, reg, mc, logger)
 	if err != nil {
 		return fmt.Errorf("supervisor: %w", err)
 	}
@@ -63,7 +65,7 @@ func run() error {
 	}
 
 	guard := auth.NewGuard(cfg.AuthTokens, cfg.AllowedHosts, cfg.AllowedOrigins)
-	runner := pipeline.NewRunner(cfg, reg, sup, stg.Dir(), logger)
+	runner := pipeline.NewRunnerWithMetrics(cfg, reg, sup, stg.Dir(), mc, logger)
 	gw := gateway.NewServer(cfg, reg, runner, stg, guard, logger)
 	defer gw.Close()
 

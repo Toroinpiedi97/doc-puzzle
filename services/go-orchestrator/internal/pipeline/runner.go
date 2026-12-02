@@ -7,16 +7,34 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/sync/singleflight"
 	"google.golang.org/grpc/metadata"
 
 	pb "doc-puzzle/gen/puzzle/v1"
+	"doc-puzzle/internal/cache"
 	"doc-puzzle/internal/config"
+	"doc-puzzle/internal/metrics"
 	"doc-puzzle/internal/registry"
 )
 
 type Restarter interface {
-	RestartBlock(ctx context.Context, name string, expectedEpoch uint64) error
+	RestartBlockReplica(ctx context.Context, name string, replicaID int, expectedEpoch uint64) error
 	RestartIngest(ctx context.Context, expectedEpoch uint64, stagingDir string) error
+}
+
+type StageTimings struct {
+	UploadMs    float64 `json:"upload_ms,omitempty"`
+	QueueWaitMs float64 `json:"queue_wait_ms"`
+	IngestMs    float64 `json:"ingest_ms"`
+	BlockWaitMs float64 `json:"block_wait_ms"`
+	ExtractMs   float64 `json:"extract_ms"`
+	TotalMs     float64 `json:"total_ms"`
+	CacheHit    bool    `json:"cache_hit"`
+	Coalesced   bool    `json:"coalesced,omitempty"`
+}
+
+func msOf(d time.Duration) float64 {
+	return float64(d.Microseconds()) / 1000.0
 }
 
 type Runner struct {
@@ -24,6 +42,9 @@ type Runner struct {
 	reg        *registry.Registry
 	restarter  Restarter
 	quarantine *Quarantine
+	cache      *cache.ResultCache
+	sf         singleflight.Group
+	metrics    *metrics.Collector
 	stagingDir string
 	globalSem  chan struct{}
 	queueSem   chan struct{}
@@ -37,6 +58,17 @@ func NewRunner(
 	stagingDir string,
 	logger *slog.Logger,
 ) *Runner {
+	return NewRunnerWithMetrics(cfg, reg, restarter, stagingDir, metrics.NewCollector(), logger)
+}
+
+func NewRunnerWithMetrics(
+	cfg config.Config,
+	reg *registry.Registry,
+	restarter Restarter,
+	stagingDir string,
+	mc *metrics.Collector,
+	logger *slog.Logger,
+) *Runner {
 	maxConc := cfg.MaxConcurrency
 	if maxConc <= 0 {
 		maxConc = 4
@@ -45,11 +77,16 @@ func NewRunner(
 	if maxQueue <= 0 {
 		maxQueue = 32
 	}
+	if mc == nil {
+		mc = metrics.NewCollector()
+	}
 	return &Runner{
 		cfg:        cfg,
 		reg:        reg,
 		restarter:  restarter,
 		quarantine: NewQuarantine(cfg.QuarantineTTL),
+		cache:      cache.NewResultCache(cfg.CacheMaxEntries, cfg.CacheMaxBytes, cfg.CacheTTL),
+		metrics:    mc,
 		stagingDir: stagingDir,
 		globalSem:  make(chan struct{}, maxConc),
 		queueSem:   make(chan struct{}, maxQueue),
@@ -57,11 +94,17 @@ func NewRunner(
 	}
 }
 
+func (r *Runner) Metrics() *metrics.Collector {
+	return r.metrics
+}
+
 type JobInput struct {
-	JobID     string
-	FileURI   string
-	BlockName string
-	Hints     map[string]string
+	JobID      string
+	FileURI    string
+	FileSHA256 string
+	BlockName  string
+	Hints      map[string]string
+	NoCache    bool
 }
 
 type JobResult struct {
@@ -70,6 +113,7 @@ type JobResult struct {
 	MIME       string
 	JSONOutput string
 	Confidence float32
+	Timings    StageTimings
 }
 
 // TryAcquireQueue reserves a bounded queue slot before uploading/spawning work.
@@ -81,6 +125,7 @@ func (r *Runner) TryAcquireQueue() (func(), bool) {
 			once.Do(func() { <-r.queueSem })
 		}, true
 	default:
+		r.metrics.QueueRejectedTotal.Add(1)
 		return nil, false
 	}
 }
@@ -101,11 +146,17 @@ func (r *Runner) Execute(ctx context.Context, in JobInput) (*JobResult, error) {
 }
 
 // ExecuteWithQueueSlot runs a job whose queue slot was already reserved via TryAcquireQueue.
-// JobTimeout starts strictly after acquiring the global concurrency slot.
+// Integrates LRU/TTL ResultCache, context-aware singleflight coalescing, worker pool routing,
+// and per-stage latency telemetry.
 func (r *Runner) ExecuteWithQueueSlot(ctx context.Context, in JobInput, onStart func()) (*JobResult, error) {
-	// 1. Validate block exists before acquiring heavy resources
+	totalStart := time.Now()
+	r.metrics.JobsTotal.Add(1)
+	r.metrics.InFlight.Add(1)
+	defer r.metrics.InFlight.Add(-1)
+
 	blockEntry, exists := r.reg.Get(in.BlockName)
 	if !exists {
+		r.metrics.JobsFailed.Add(1)
 		return nil, &PipelineError{
 			Stage:     "routing",
 			Kind:      pb.ErrorKind_ERROR_KIND_INVALID_FILE,
@@ -115,19 +166,95 @@ func (r *Runner) ExecuteWithQueueSlot(ctx context.Context, in JobInput, onStart 
 		}
 	}
 
-	// 2. Global concurrency slot
+	// Fast-path 1: Result Cache check (if streaming SHA-256 is available and caching is allowed)
+	var cacheKey string
+	if !in.NoCache && in.FileSHA256 != "" && r.cache.Enabled() {
+		cacheKey = cache.Key(in.BlockName, blockEntry.Version(), in.FileSHA256, in.Hints)
+		if entry, hit := r.cache.Get(cacheKey); hit {
+			r.metrics.CacheHits.Add(1)
+			tot := time.Since(totalStart)
+			r.metrics.ObserveTotal(tot)
+			if onStart != nil {
+				onStart()
+			}
+			return &JobResult{
+				JobID:      in.JobID,
+				SHA256:     entry.SHA256,
+				MIME:       entry.MIME,
+				JSONOutput: entry.JSONOutput,
+				Confidence: entry.Confidence,
+				Timings: StageTimings{
+					TotalMs:  msOf(tot),
+					CacheHit: true,
+				},
+			}, nil
+		}
+		r.metrics.CacheMisses.Add(1)
+	}
+
+	// Fast-path 2: Singleflight coalescing for identical concurrent requests
+	if cacheKey != "" {
+		resCh := r.sf.DoChan(cacheKey, func() (any, error) {
+			// Run detached from a single caller's cancel so one disconnect doesn't abort all coalesced callers.
+			return r.executeUncached(context.Background(), in, blockEntry, cacheKey, onStart)
+		})
+
+		select {
+		case sfRes := <-resCh:
+			if sfRes.Err != nil {
+				r.metrics.JobsFailed.Add(1)
+				return nil, sfRes.Err
+			}
+			orig := sfRes.Val.(*JobResult)
+			copied := *orig
+			copied.JobID = in.JobID
+			if sfRes.Shared {
+				r.metrics.CoalescedTotal.Add(1)
+				copied.Timings.Coalesced = true
+			}
+			tot := time.Since(totalStart)
+			copied.Timings.TotalMs = msOf(tot)
+			r.metrics.ObserveTotal(tot)
+			return &copied, nil
+		case <-ctx.Done():
+			r.metrics.JobsFailed.Add(1)
+			return nil, r.mapContextErr("coalesce", ctx.Err())
+		}
+	}
+
+	res, err := r.executeUncached(ctx, in, blockEntry, "", onStart)
+	if err != nil {
+		r.metrics.JobsFailed.Add(1)
+		return nil, err
+	}
+	tot := time.Since(totalStart)
+	res.Timings.TotalMs = msOf(tot)
+	r.metrics.ObserveTotal(tot)
+	return res, nil
+}
+
+func (r *Runner) executeUncached(
+	ctx context.Context,
+	in JobInput,
+	blockEntry *registry.BlockEntry,
+	cacheKey string,
+	onStart func(),
+) (*JobResult, error) {
+	queueStart := time.Now()
 	select {
 	case r.globalSem <- struct{}{}:
 		defer func() { <-r.globalSem }()
 	case <-ctx.Done():
 		return nil, r.mapContextErr("queue", ctx.Err())
 	}
+	queueDur := time.Since(queueStart)
+	r.metrics.ObserveQueueWait(queueDur)
 
 	if onStart != nil {
 		onStart()
 	}
 
-	// 3. Start JobTimeout AFTER acquiring concurrency slot (respecting parent cancel/deadline)
+	// Start JobTimeout AFTER acquiring concurrency slot
 	execCtx := ctx
 	var cancelExec context.CancelFunc
 	if r.cfg.JobTimeout > 0 {
@@ -135,13 +262,15 @@ func (r *Runner) ExecuteWithQueueSlot(ctx context.Context, in JobInput, onStart 
 		defer cancelExec()
 	}
 
-	// 4. Stage 1: Rust Ingest (max 1 attempt if DeadlineExceeded)
-	inspectResp, err := r.runIngest(execCtx, in)
+	// Stage 1: Rust Ingest (skips pdf_extract when blockEntry.NeedsText() == false)
+	ingestStart := time.Now()
+	inspectResp, err := r.runIngest(execCtx, in, !blockEntry.NeedsText())
 	if err != nil {
 		return nil, err
 	}
+	ingestDur := time.Since(ingestStart)
+	r.metrics.ObserveIngest(ingestDur)
 
-	// 5. MIME compatibility check against block manifest
 	if !blockEntry.SupportsMime(inspectResp.DetectedMime) {
 		return nil, &PipelineError{
 			Stage:     "routing",
@@ -152,7 +281,6 @@ func (r *Runner) ExecuteWithQueueSlot(ctx context.Context, in JobInput, onStart 
 		}
 	}
 
-	// 6. Quarantine check for poison pill documents
 	if r.quarantine.IsQuarantined(in.BlockName, inspectResp.Sha256) {
 		return nil, &PipelineError{
 			Stage:     "quarantine",
@@ -163,22 +291,51 @@ func (r *Runner) ExecuteWithQueueSlot(ctx context.Context, in JobInput, onStart 
 		}
 	}
 
-	// 7. Acquire per-block semaphore BEFORE starting block timeout
-	blockSem := blockEntry.Semaphore()
-	select {
-	case blockSem <- struct{}{}:
-		defer func() { <-blockSem }()
-	case <-execCtx.Done():
-		return nil, r.mapContextErr("block_queue", execCtx.Err())
+	// Stage 2: Acquire a worker slot from the block's multi-replica pool BEFORE block timeout
+	blockWaitStart := time.Now()
+	slot, releaseSlot, err := blockEntry.AcquireSlot(execCtx)
+	if err != nil {
+		return nil, r.mapContextErr("block_queue", err)
 	}
+	defer releaseSlot()
+	blockWaitDur := time.Since(blockWaitStart)
+	r.metrics.ObserveBlockWait(blockWaitDur)
 
-	// 8. Stage 2: Python Extraction Block with atomic epoch lookup & crash/timeout recovery
-	extractResp, err := r.runBlock(execCtx, in, blockEntry, inspectResp)
+	extractStart := time.Now()
+	extractResp, err := r.runBlockOnSlot(execCtx, in, slot, inspectResp)
 	if err != nil {
 		return nil, err
 	}
+	extractDur := time.Since(extractStart)
+	r.metrics.ObserveExtract(extractDur)
 
-	r.logger.Info("job completato", "job_id", in.JobID, "sha256", inspectResp.Sha256, "block", in.BlockName)
+	// Populate ResultCache on successful extraction
+	if cacheKey != "" {
+		r.cache.Set(cacheKey, cache.Entry{
+			SHA256:     inspectResp.Sha256,
+			MIME:       inspectResp.DetectedMime,
+			JSONOutput: extractResp.PayloadJson,
+			Confidence: extractResp.Confidence,
+		})
+	} else if !in.NoCache && r.cache.Enabled() && inspectResp.Sha256 != "" {
+		k := cache.Key(in.BlockName, blockEntry.Version(), inspectResp.Sha256, in.Hints)
+		r.cache.Set(k, cache.Entry{
+			SHA256:     inspectResp.Sha256,
+			MIME:       inspectResp.DetectedMime,
+			JSONOutput: extractResp.PayloadJson,
+			Confidence: extractResp.Confidence,
+		})
+	}
+
+	r.logger.Info(
+		"job completato",
+		"job_id", in.JobID,
+		"sha256", inspectResp.Sha256,
+		"block", in.BlockName,
+		"replica", slot.ReplicaID,
+		"ingest_ms", msOf(ingestDur),
+		"extract_ms", msOf(extractDur),
+	)
 
 	return &JobResult{
 		JobID:      in.JobID,
@@ -186,10 +343,16 @@ func (r *Runner) ExecuteWithQueueSlot(ctx context.Context, in JobInput, onStart 
 		MIME:       inspectResp.DetectedMime,
 		JSONOutput: extractResp.PayloadJson,
 		Confidence: extractResp.Confidence,
+		Timings: StageTimings{
+			QueueWaitMs: msOf(queueDur),
+			IngestMs:    msOf(ingestDur),
+			BlockWaitMs: msOf(blockWaitDur),
+			ExtractMs:   msOf(extractDur),
+		},
 	}, nil
 }
 
-func (r *Runner) runIngest(ctx context.Context, in JobInput) (*pb.InspectAndPrepareResponse, error) {
+func (r *Runner) runIngest(ctx context.Context, in JobInput, skipText bool) (*pb.InspectAndPrepareResponse, error) {
 	ingestTimeout := r.cfg.IngestTimeout
 	if ingestTimeout <= 0 {
 		ingestTimeout = 10 * time.Second
@@ -210,12 +373,13 @@ func (r *Runner) runIngest(ctx context.Context, in JobInput) (*pb.InspectAndPrep
 
 		callCtx, cancel := context.WithTimeout(r.withInternalAuth(ctx), ingestTimeout)
 		resp, rpcErr := ingest.Client.InspectAndPrepare(callCtx, &pb.InspectAndPrepareRequest{
-			JobId:        in.JobID,
-			FileUri:      in.FileURI,
-			MaxBytes:     uint64(r.cfg.MaxUploadBytes),
-			MaxPages:     r.cfg.MaxPages,
-			MaxPixels:    r.cfg.MaxPixels,
-			MaxTextBytes: r.cfg.MaxTextBytes,
+			JobId:              in.JobID,
+			FileUri:            in.FileURI,
+			MaxBytes:           uint64(r.cfg.MaxUploadBytes),
+			MaxPages:           r.cfg.MaxPages,
+			MaxPixels:          r.cfg.MaxPixels,
+			MaxTextBytes:       r.cfg.MaxTextBytes,
+			SkipTextExtraction: skipText,
 		})
 		cancel()
 
@@ -239,7 +403,6 @@ func (r *Runner) runIngest(ctx context.Context, in JobInput) (*pb.InspectAndPrep
 		lastErr = pe
 
 		if IsDeadlineExceeded(rpcErr) {
-			// Restart hung rust-ingest and do NOT retry hostile PDF parsing repeatedly
 			if r.restarter != nil {
 				_ = r.restarter.RestartIngest(ctx, ingest.Epoch, r.stagingDir)
 			}
@@ -257,10 +420,10 @@ func (r *Runner) runIngest(ctx context.Context, in JobInput) (*pb.InspectAndPrep
 	return nil, lastErr
 }
 
-func (r *Runner) runBlock(
+func (r *Runner) runBlockOnSlot(
 	ctx context.Context,
 	in JobInput,
-	blockEntry *registry.BlockEntry,
+	slot *registry.WorkerSlot,
 	inspectResp *pb.InspectAndPrepareResponse,
 ) (*pb.ExtractResponse, error) {
 	blockTimeout := r.cfg.BlockTimeout
@@ -270,12 +433,12 @@ func (r *Runner) runBlock(
 
 	crashedAttempts := 0
 	for attempt := 0; attempt < 2; attempt++ {
-		worker := blockEntry.Active()
+		worker := slot.Active()
 		if worker == nil {
 			if err := sleepCtx(ctx, 200*time.Millisecond); err != nil {
 				return nil, r.mapContextErr("extract", err)
 			}
-			worker = blockEntry.Active()
+			worker = slot.Active()
 			if worker == nil {
 				return nil, &PipelineError{
 					Stage:     "extract",
@@ -318,9 +481,8 @@ func (r *Runner) runBlock(
 		pe := ClassifyGRPCError("extract", rpcErr)
 
 		if IsDeadlineExceeded(rpcErr) {
-			// Only restart if this exact worker epoch timed out while actively running
 			if r.restarter != nil {
-				_ = r.restarter.RestartBlock(ctx, in.BlockName, worker.Epoch)
+				_ = r.restarter.RestartBlockReplica(ctx, in.BlockName, slot.ReplicaID, worker.Epoch)
 			}
 			return nil, &PipelineError{
 				Stage:     "extract",
@@ -346,7 +508,7 @@ func (r *Runner) runBlock(
 				}
 			}
 			if r.restarter != nil {
-				_ = r.restarter.RestartBlock(ctx, in.BlockName, worker.Epoch)
+				_ = r.restarter.RestartBlockReplica(ctx, in.BlockName, slot.ReplicaID, worker.Epoch)
 			}
 			if err := sleepCtx(ctx, 250*time.Millisecond); err != nil {
 				return nil, r.mapContextErr("extract", err)

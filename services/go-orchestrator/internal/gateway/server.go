@@ -74,6 +74,7 @@ func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /v1/health/live", s.handleHealthLive)
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
+	mux.HandleFunc("GET /v1/metrics", s.handleMetrics)
 	mux.HandleFunc("GET /v1/openapi.yaml", s.handleOpenAPI)
 	mux.HandleFunc("GET /v1/blocks", s.handleListBlocks)
 	mux.HandleFunc("GET /v1/blocks/{name}/schema", s.handleBlockSchema)
@@ -94,9 +95,14 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 	ingest := s.reg.Ingest()
 	blocks := s.reg.List()
 	blockStates := make(map[string]bool, len(blocks))
+	replicaStates := make(map[string]map[string]int, len(blocks))
 	allHealthy := ingest != nil
 	for _, b := range blocks {
 		blockStates[b.Name] = b.Healthy
+		replicaStates[b.Name] = map[string]int{
+			"healthy": b.HealthyReplicas,
+			"total":   b.Replicas,
+		}
 		if !b.Healthy {
 			allHealthy = false
 		}
@@ -108,10 +114,22 @@ func (s *Server) handleHealth(w http.ResponseWriter, _ *http.Request) {
 		code = http.StatusServiceUnavailable
 	}
 	writeJSON(w, code, map[string]any{
-		"status": statusStr,
-		"ingest": ingest != nil,
-		"blocks": blockStates,
+		"status":   statusStr,
+		"ingest":   ingest != nil,
+		"blocks":   blockStates,
+		"replicas": replicaStates,
 	})
+}
+
+func (s *Server) handleMetrics(w http.ResponseWriter, r *http.Request) {
+	mc := s.runner.Metrics()
+	if strings.EqualFold(r.URL.Query().Get("format"), "prometheus") {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = io.WriteString(w, mc.PrometheusText())
+		return
+	}
+	writeJSON(w, http.StatusOK, mc.Snapshot())
 }
 
 func (s *Server) handleOpenAPI(w http.ResponseWriter, _ *http.Request) {
@@ -139,6 +157,23 @@ func (s *Server) handleBlockSchema(w http.ResponseWriter, r *http.Request) {
 	_, _ = w.Write(desc.OutputJSONSchema)
 }
 
+func formatServerTiming(t pipeline.StageTimings) string {
+	cacheDesc := "miss"
+	if t.CacheHit {
+		cacheDesc = "hit"
+	} else if t.Coalesced {
+		cacheDesc = "coalesced"
+	}
+	return fmt.Sprintf(
+		"upload;dur=%.2f, queue;dur=%.2f, ingest;dur=%.2f, block_wait;dur=%.2f, extract;dur=%.2f, total;dur=%.2f, cache;desc=%q",
+		t.UploadMs, t.QueueWaitMs, t.IngestMs, t.BlockWaitMs, t.ExtractMs, t.TotalMs, cacheDesc,
+	)
+}
+
+func isNoCache(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.Header.Get("Cache-Control")), "no-cache")
+}
+
 func (s *Server) handleExtractSync(w http.ResponseWriter, r *http.Request) {
 	releaseQueue, ok := s.runner.TryAcquireQueue()
 	if !ok {
@@ -153,22 +188,25 @@ func (s *Server) handleExtractSync(w http.ResponseWriter, r *http.Request) {
 	defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
 
 	jobID := uuid.NewString()
-	blockName, hints, stagingPath, err := s.readMultipartUpload(w, r, jobID)
+	up, err := s.readMultipartUpload(w, r, jobID)
 	if err != nil {
 		writeUploadError(w, err)
 		return
 	}
+	s.runner.Metrics().ObserveUpload(up.UploadDur)
 	defer func() {
-		if remErr := staging.SafeRemove(stagingPath); remErr != nil {
+		if remErr := staging.SafeRemove(up.StagingPath); remErr != nil {
 			s.logger.Warn("pulizia staging sync fallita", "err", remErr)
 		}
 	}()
 
 	res, execErr := s.runner.ExecuteWithQueueSlot(r.Context(), pipeline.JobInput{
-		JobID:     jobID,
-		FileURI:   staging.FileURI(stagingPath),
-		BlockName: blockName,
-		Hints:     hints,
+		JobID:      jobID,
+		FileURI:    staging.FileURI(up.StagingPath),
+		FileSHA256: up.FileSHA256,
+		BlockName:  up.BlockName,
+		Hints:      up.Hints,
+		NoCache:    isNoCache(r),
 	}, nil)
 	if execErr != nil {
 		if r.Context().Err() != nil {
@@ -183,13 +221,17 @@ func (s *Server) handleExtractSync(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	res.Timings.UploadMs = float64(up.UploadDur.Microseconds()) / 1000.0
+	w.Header().Set("Server-Timing", formatServerTiming(res.Timings))
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"job_id":     res.JobID,
-		"block_name": blockName,
+		"block_name": up.BlockName,
 		"sha256":     res.SHA256,
 		"mime":       res.MIME,
 		"payload":    json.RawMessage(res.JSONOutput),
 		"confidence": res.Confidence,
+		"timings":    res.Timings,
 	})
 }
 
@@ -221,7 +263,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 
 	rc := http.NewResponseController(w)
 	_ = rc.SetReadDeadline(time.Now().Add(60 * time.Second))
-	blockName, hints, stagingPath, err := s.readMultipartUpload(w, r, jobID)
+	up, err := s.readMultipartUpload(w, r, jobID)
 	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		releaseQueue()
@@ -229,11 +271,13 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		writeUploadError(w, err)
 		return
 	}
+	s.runner.Metrics().ObserveUpload(up.UploadDur)
+	noCache := isNoCache(r)
 
 	// Execution timeout starts inside Runner after acquiring concurrency slot; cancel is for DELETE /v1/jobs/{id}.
 	jobCtx, cancel := context.WithCancel(context.Background())
 	s.broker.CreateJob(jobID, ownerID, cancel)
-	s.broker.Publish(JobEvent{JobID: jobID, Status: StatusQueued, BlockName: blockName})
+	s.broker.Publish(JobEvent{JobID: jobID, Status: StatusQueued, BlockName: up.BlockName})
 
 	s.wg.Add(1)
 	go func() {
@@ -241,18 +285,20 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		defer releaseQueue()
 		defer cancel()
 		defer func() {
-			if remErr := staging.SafeRemove(stagingPath); remErr != nil {
+			if remErr := staging.SafeRemove(up.StagingPath); remErr != nil {
 				s.logger.Warn("pulizia staging async fallita", "err", remErr)
 			}
 		}()
 
 		res, execErr := s.runner.ExecuteWithQueueSlot(jobCtx, pipeline.JobInput{
-			JobID:     jobID,
-			FileURI:   staging.FileURI(stagingPath),
-			BlockName: blockName,
-			Hints:     hints,
+			JobID:      jobID,
+			FileURI:    staging.FileURI(up.StagingPath),
+			FileSHA256: up.FileSHA256,
+			BlockName:  up.BlockName,
+			Hints:      up.Hints,
+			NoCache:    noCache,
 		}, func() {
-			s.broker.Publish(JobEvent{JobID: jobID, Status: StatusProcessing, BlockName: blockName})
+			s.broker.Publish(JobEvent{JobID: jobID, Status: StatusProcessing, BlockName: up.BlockName})
 		})
 		if execErr != nil {
 			code, msg, retryable := sanitizeError(execErr)
@@ -263,7 +309,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			s.broker.Publish(JobEvent{
 				JobID:     jobID,
 				Status:    status,
-				BlockName: blockName,
+				BlockName: up.BlockName,
 				ErrorCode: code,
 				ErrorMsg:  msg,
 				Retryable: retryable,
@@ -271,13 +317,16 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		res.Timings.UploadMs = float64(up.UploadDur.Microseconds()) / 1000.0
+		timings := res.Timings
 		s.broker.Publish(JobEvent{
 			JobID:      jobID,
 			Status:     StatusCompleted,
-			BlockName:  blockName,
+			BlockName:  up.BlockName,
 			SHA256:     res.SHA256,
 			Payload:    json.RawMessage(res.JSONOutput),
 			Confidence: res.Confidence,
+			Timings:    &timings,
 		})
 	}()
 
@@ -419,19 +468,30 @@ type uploadError struct {
 
 func (e *uploadError) Error() string { return e.msg }
 
-// readMultipartUpload streams the uploaded file directly to a 0400 staging file without double buffering.
-func (s *Server) readMultipartUpload(w http.ResponseWriter, r *http.Request, jobID string) (string, map[string]string, string, error) {
+type uploadResult struct {
+	BlockName   string
+	Hints       map[string]string
+	StagingPath string
+	FileSHA256  string
+	UploadDur   time.Duration
+}
+
+// readMultipartUpload streams the uploaded file directly to a 0400 staging file using a 128 KiB pooled buffer
+// while computing SHA-256 in a single pass.
+func (s *Server) readMultipartUpload(w http.ResponseWriter, r *http.Request, jobID string) (uploadResult, error) {
+	start := time.Now()
 	maxBytes := s.cfg.MaxUploadBytes + (512 * 1024) // allowance for multipart headers & form fields
 	r.Body = http.MaxBytesReader(w, r.Body, maxBytes)
 
 	mr, err := r.MultipartReader()
 	if err != nil {
-		return "", nil, "", &uploadError{http.StatusBadRequest, "INVALID_MULTIPART", "Richiesta multipart/form-data non valida"}
+		return uploadResult{}, &uploadError{http.StatusBadRequest, "INVALID_MULTIPART", "Richiesta multipart/form-data non valida"}
 	}
 
 	var blockName string
 	hints := make(map[string]string)
 	var stagingPath string
+	var fileSHA256 string
 	var fileSaved bool
 
 	cleanupOnErr := func() {
@@ -449,9 +509,9 @@ func (s *Server) readMultipartUpload(w http.ResponseWriter, r *http.Request, job
 			cleanupOnErr()
 			var maxErr *http.MaxBytesError
 			if errors.As(err, &maxErr) {
-				return "", nil, "", &uploadError{http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "File supera il limite massimo consentito"}
+				return uploadResult{}, &uploadError{http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "File supera il limite massimo consentito"}
 			}
-			return "", nil, "", &uploadError{http.StatusBadRequest, "INVALID_MULTIPART", "Errore lettura streaming multipart"}
+			return uploadResult{}, &uploadError{http.StatusBadRequest, "INVALID_MULTIPART", "Errore lettura streaming multipart"}
 		}
 
 		formName := part.FormName()
@@ -461,7 +521,7 @@ func (s *Server) readMultipartUpload(w http.ResponseWriter, r *http.Request, job
 			_ = part.Close()
 			if readErr != nil {
 				cleanupOnErr()
-				return "", nil, "", &uploadError{http.StatusBadRequest, "INVALID_ARGUMENT", "Errore lettura block_name"}
+				return uploadResult{}, &uploadError{http.StatusBadRequest, "INVALID_ARGUMENT", "Errore lettura block_name"}
 			}
 			blockName = strings.TrimSpace(string(raw))
 		case "hints":
@@ -469,12 +529,12 @@ func (s *Server) readMultipartUpload(w http.ResponseWriter, r *http.Request, job
 			_ = part.Close()
 			if readErr != nil {
 				cleanupOnErr()
-				return "", nil, "", &uploadError{http.StatusBadRequest, "INVALID_ARGUMENT", "Errore lettura hints"}
+				return uploadResult{}, &uploadError{http.StatusBadRequest, "INVALID_ARGUMENT", "Errore lettura hints"}
 			}
 			if len(raw) > 0 {
 				if jsonErr := json.Unmarshal(raw, &hints); jsonErr != nil {
 					cleanupOnErr()
-					return "", nil, "", &uploadError{http.StatusBadRequest, "INVALID_HINTS", "Campo hints JSON non valido"}
+					return uploadResult{}, &uploadError{http.StatusBadRequest, "INVALID_HINTS", "Campo hints JSON non valido"}
 				}
 			}
 		case "file":
@@ -486,37 +546,38 @@ func (s *Server) readMultipartUpload(w http.ResponseWriter, r *http.Request, job
 			if createErr != nil {
 				_ = part.Close()
 				cleanupOnErr()
-				return "", nil, "", &uploadError{http.StatusInternalServerError, "STAGING_ERROR", "Errore storage temporaneo"}
+				return uploadResult{}, &uploadError{http.StatusInternalServerError, "STAGING_ERROR", "Errore storage temporaneo"}
 			}
 			stagingPath = tmpPath
 
-			n, copyErr := io.Copy(tmpFile, io.LimitReader(part, s.cfg.MaxUploadBytes+1))
+			n, shaHex, copyErr := staging.CopyAndHash(tmpFile, part, s.cfg.MaxUploadBytes+1)
 			_ = part.Close()
 			closeErr := tmpFile.Close()
 			if copyErr != nil {
 				cleanupOnErr()
 				var maxErr *http.MaxBytesError
 				if errors.As(copyErr, &maxErr) {
-					return "", nil, "", &uploadError{http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "File supera il limite massimo consentito"}
+					return uploadResult{}, &uploadError{http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "File supera il limite massimo consentito"}
 				}
-				return "", nil, "", &uploadError{http.StatusInternalServerError, "STAGING_WRITE_ERROR", "Errore scrittura file in staging"}
+				return uploadResult{}, &uploadError{http.StatusInternalServerError, "STAGING_WRITE_ERROR", "Errore scrittura file in staging"}
 			}
 			if closeErr != nil {
 				cleanupOnErr()
-				return "", nil, "", &uploadError{http.StatusInternalServerError, "STAGING_CLOSE_ERROR", "Errore chiusura file in staging"}
+				return uploadResult{}, &uploadError{http.StatusInternalServerError, "STAGING_CLOSE_ERROR", "Errore chiusura file in staging"}
 			}
 			if n == 0 {
 				cleanupOnErr()
-				return "", nil, "", &uploadError{http.StatusBadRequest, "EMPTY_FILE", "File vuoto"}
+				return uploadResult{}, &uploadError{http.StatusBadRequest, "EMPTY_FILE", "File vuoto"}
 			}
 			if n > s.cfg.MaxUploadBytes {
 				cleanupOnErr()
-				return "", nil, "", &uploadError{http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "File supera il limite massimo consentito"}
+				return uploadResult{}, &uploadError{http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "File supera il limite massimo consentito"}
 			}
 			if sealErr := s.staging.SealReadOnly(stagingPath); sealErr != nil {
 				cleanupOnErr()
-				return "", nil, "", &uploadError{http.StatusInternalServerError, "STAGING_SEAL_ERROR", "Errore permessi file in staging"}
+				return uploadResult{}, &uploadError{http.StatusInternalServerError, "STAGING_SEAL_ERROR", "Errore permessi file in staging"}
 			}
+			fileSHA256 = shaHex
 			fileSaved = true
 		default:
 			_ = part.Close()
@@ -525,14 +586,20 @@ func (s *Server) readMultipartUpload(w http.ResponseWriter, r *http.Request, job
 
 	if blockName == "" {
 		cleanupOnErr()
-		return "", nil, "", &uploadError{http.StatusBadRequest, "INVALID_ARGUMENT", "Campo 'block_name' obbligatorio"}
+		return uploadResult{}, &uploadError{http.StatusBadRequest, "INVALID_ARGUMENT", "Campo 'block_name' obbligatorio"}
 	}
 	if !fileSaved {
 		cleanupOnErr()
-		return "", nil, "", &uploadError{http.StatusBadRequest, "INVALID_ARGUMENT", "Campo 'file' mancante"}
+		return uploadResult{}, &uploadError{http.StatusBadRequest, "INVALID_ARGUMENT", "Campo 'file' mancante"}
 	}
 
-	return blockName, hints, stagingPath, nil
+	return uploadResult{
+		BlockName:   blockName,
+		Hints:       hints,
+		StagingPath: stagingPath,
+		FileSHA256:  fileSHA256,
+		UploadDur:   time.Since(start),
+	}, nil
 }
 
 func (s *Server) reserveIdempotency(ownerID, key, jobID string) (string, bool) {

@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"sync"
 	"time"
+
+	"doc-puzzle/internal/pipeline"
 )
 
 type JobStatus string
@@ -22,17 +24,18 @@ func (s JobStatus) IsTerminal() bool {
 }
 
 type JobEvent struct {
-	JobID      string          `json:"job_id"`
-	Seq        uint64          `json:"seq"`
-	Status     JobStatus       `json:"status"`
-	BlockName  string          `json:"block_name,omitempty"`
-	SHA256     string          `json:"sha256,omitempty"`
-	Payload    json.RawMessage `json:"payload,omitempty"`
-	Confidence float32         `json:"confidence,omitempty"`
-	ErrorCode  string          `json:"error_code,omitempty"`
-	ErrorMsg   string          `json:"error_message,omitempty"`
-	Retryable  bool            `json:"retryable,omitempty"`
-	Timestamp  time.Time       `json:"timestamp"`
+	JobID      string                 `json:"job_id"`
+	Seq        uint64                 `json:"seq"`
+	Status     JobStatus              `json:"status"`
+	BlockName  string                 `json:"block_name,omitempty"`
+	SHA256     string                 `json:"sha256,omitempty"`
+	Payload    json.RawMessage        `json:"payload,omitempty"`
+	Confidence float32                `json:"confidence,omitempty"`
+	Timings    *pipeline.StageTimings `json:"timings,omitempty"`
+	ErrorCode  string                 `json:"error_code,omitempty"`
+	ErrorMsg   string                 `json:"error_message,omitempty"`
+	Retryable  bool                   `json:"retryable,omitempty"`
+	Timestamp  time.Time              `json:"timestamp"`
 }
 
 type subscriber struct {

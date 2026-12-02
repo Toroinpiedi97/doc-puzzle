@@ -54,6 +54,7 @@ class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
             description=self._block.description,
             supported_mimes=list(self._block.supported_mimes),
             output_json_schema=json.dumps(schema, ensure_ascii=False),
+            needs_text=self._block.needs_text,
         )
 
     def Extract(self, request: pb.ExtractRequest, context: grpc.ServicerContext) -> pb.ExtractResponse:

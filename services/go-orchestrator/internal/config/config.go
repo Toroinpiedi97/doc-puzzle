@@ -42,10 +42,14 @@ type Config struct {
 	JobTimeout         time.Duration `toml:"job_timeout"`
 	IngestTimeout      time.Duration `toml:"ingest_timeout"`
 	BlockTimeout       time.Duration `toml:"block_timeout"`
-	EventTTL           time.Duration `toml:"event_ttl"`
-	QuarantineTTL      time.Duration `toml:"quarantine_ttl"`
-	WatchStdin         bool          `toml:"watch_stdin"`
-	InternalToken      string        `toml:"-"`
+	EventTTL              time.Duration `toml:"event_ttl"`
+	QuarantineTTL         time.Duration `toml:"quarantine_ttl"`
+	BlockReplicasOverride string        `toml:"block_replicas"`
+	CacheMaxEntries       int           `toml:"cache_max_entries"`
+	CacheMaxBytes         int           `toml:"cache_max_bytes"`
+	CacheTTL              time.Duration `toml:"cache_ttl"`
+	WatchStdin            bool          `toml:"watch_stdin"`
+	InternalToken         string        `toml:"-"`
 }
 
 func Default() Config {
@@ -64,17 +68,20 @@ func Default() Config {
 			"http://localhost:3000",
 			"http://localhost:5173",
 		},
-		MaxUploadBytes: 25 * 1024 * 1024,
-		MaxPages:       100,
-		MaxPixels:      50_000_000,
-		MaxTextBytes:   512 * 1024,
-		MaxConcurrency: 4,
-		MaxQueueDepth:  32,
-		JobTimeout:     2 * time.Minute,
-		IngestTimeout:  10 * time.Second,
-		BlockTimeout:   45 * time.Second,
-		EventTTL:       30 * time.Minute,
-		QuarantineTTL:  15 * time.Minute,
+		MaxUploadBytes:  25 * 1024 * 1024,
+		MaxPages:        100,
+		MaxPixels:       50_000_000,
+		MaxTextBytes:    512 * 1024,
+		MaxConcurrency:  4,
+		MaxQueueDepth:   32,
+		JobTimeout:      2 * time.Minute,
+		IngestTimeout:   10 * time.Second,
+		BlockTimeout:    45 * time.Second,
+		EventTTL:        30 * time.Minute,
+		QuarantineTTL:   15 * time.Minute,
+		CacheMaxEntries: 256,
+		CacheMaxBytes:   32 * 1024 * 1024,
+		CacheTTL:        5 * time.Minute,
 	}
 }
 
@@ -178,9 +185,6 @@ func Load(args []string) (Config, error) {
 	if stagingDir != "" {
 		cfg.StagingDir = stagingDir
 	}
-	if cfg.StagingDir == "" {
-		cfg.StagingDir = os.TempDir()
-	}
 
 	if v := os.Getenv("DOC_PUZZLE_RUST_INGEST_BIN"); v != "" {
 		cfg.RustIngestBin = v
@@ -200,6 +204,19 @@ func Load(args []string) (Config, error) {
 
 	if v := os.Getenv("DOC_PUZZLE_PYTHON_STANDALONE"); v != "" {
 		cfg.PythonStandalone = v
+	}
+	if v := os.Getenv("DOC_PUZZLE_BLOCK_REPLICAS"); v != "" {
+		cfg.BlockReplicasOverride = strings.TrimSpace(v)
+	}
+	if v := os.Getenv("DOC_PUZZLE_CACHE_MAX_ENTRIES"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+			cfg.CacheMaxEntries = n
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_CACHE_TTL"); v != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d >= 0 {
+			cfg.CacheTTL = d
+		}
 	}
 
 	if v := os.Getenv("DOC_PUZZLE_MAX_UPLOAD_BYTES"); v != "" {

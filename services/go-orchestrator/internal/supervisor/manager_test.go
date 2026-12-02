@@ -42,6 +42,7 @@ func TestSupervisorStartsRealIngestAndBlockAndRecoversFromKill(t *testing.T) {
 	cfg.BlocksDir = blocksDir
 	cfg.RustIngestBin = rustBin
 	cfg.InternalToken = "test-internal-token-123"
+	cfg.BlockReplicasOverride = "2"
 
 	reg := registry.New()
 	logger := slog.New(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{Level: slog.LevelWarn}))
@@ -66,35 +67,42 @@ func TestSupervisorStartsRealIngestAndBlockAndRecoversFromKill(t *testing.T) {
 	if !ok || entry.Active() == nil {
 		t.Fatal("expected swiss_qr_v1 to be registered and active")
 	}
-	firstPort := entry.Active().Port
-	firstEpoch := entry.Active().Epoch
 
-	// Verify Describe() populated output JSON schema with Decimal as string
 	desc := entry.Descriptor()
+	if desc.Replicas != 2 || desc.HealthyReplicas != 2 {
+		t.Fatalf("expected 2 healthy replicas, got %+v", desc)
+	}
+	if desc.NeedsText {
+		t.Fatal("expected swiss_qr_v1 NeedsText=false")
+	}
 	if len(desc.OutputJSONSchema) == 0 {
 		t.Fatal("expected Describe() to populate OutputJSONSchema")
 	}
 
-	// Fault injection: kill the python worker process directly and verify auto-restart on new port & epoch
+	// Fault injection: kill replica 0 and verify replica 0 auto-restarts while replica 1 stays healthy
+	key0 := replicaKey("swiss_qr_v1", 0)
 	sup.mu.Lock()
-	proc := sup.blocks["swiss_qr_v1"]
+	proc := sup.blocks[key0]
 	sup.mu.Unlock()
 	if proc == nil || proc.cmd == nil || proc.cmd.Process == nil {
-		t.Fatal("missing managed process for swiss_qr_v1")
+		t.Fatalf("missing managed process for %s", key0)
 	}
+	firstEpoch := proc.epoch
 	_ = proc.cmd.Process.Kill()
 
 	deadline := time.Now().Add(10 * time.Second)
 	restarted := false
 	for time.Now().Before(deadline) {
-		cur := entry.Active()
-		if cur != nil && cur.Epoch > firstEpoch && cur.Port != firstPort && entry.Descriptor().Healthy {
+		sup.mu.Lock()
+		curProc := sup.blocks[key0]
+		sup.mu.Unlock()
+		if curProc != nil && curProc.epoch > firstEpoch && entry.Descriptor().HealthyReplicas == 2 {
 			restarted = true
 			break
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 	if !restarted {
-		t.Fatalf("expected swiss_qr_v1 to auto-restart after kill (epoch=%d, port=%d)", entry.Active().Epoch, entry.Active().Port)
+		t.Fatalf("expected %s to auto-restart after kill", key0)
 	}
 }

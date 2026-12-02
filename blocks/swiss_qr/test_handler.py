@@ -188,3 +188,44 @@ def test_rejects_invalid_spc_variants(tmp_path: Path) -> None:
             )
         )
     assert exc2.value.code == "QR_NOT_FOUND"
+
+
+def test_multipage_pdf_renders_lazily_and_skips_page_zero(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from PIL import Image
+
+    # Build a 2-page PDF: page 0 blank, page 1 (last page) has Swiss QR in bottom half
+    page0 = Image.new("RGB", (595, 842), "white")
+    page1 = Image.new("RGB", (595, 842), "white")
+    qr_pil = qrcode.make(SAMPLE_QRR_SPC).convert("RGB").resize((240, 240))
+    page1.paste(qr_pil, (180, 520))
+
+    pdf_path = tmp_path / "multipage.pdf"
+    page0.save(pdf_path, "PDF", save_all=True, append_images=[page1])
+
+    block = SwissQRBlock()
+    rendered_pages: list[int] = []
+    orig_render = block._render_pdf_page_gray
+
+    def spy_render(pdf, idx: int):
+        rendered_pages.append(idx)
+        return orig_render(pdf, idx)
+
+    monkeypatch.setattr(block, "_render_pdf_page_gray", spy_render)
+
+    out = block.process(
+        BlockContext(
+            job_id="job-pdf-lazy",
+            file_uri=pdf_path.as_uri(),
+            file_path=pdf_path,
+            mime="application/pdf",
+            pre_extracted_text="",
+            hints={},
+            is_active=lambda: True,
+        )
+    )
+    assert out.data.iban == "CH4431999123000889012"
+    assert out.data.amount == Decimal("1949.75")
+    # Only the last page (index 1) should have been rendered; page 0 was skipped!
+    assert rendered_pages == [1]
+    assert block.needs_text is False
+

@@ -22,6 +22,7 @@ export type {
   JobStatus,
   KnownBlockName,
   PartyAddress,
+  StageTimings,
   SwissQRBillSchema,
   SyncExtractResponse,
 } from "./types";

@@ -12,6 +12,7 @@ pub struct InspectionLimits {
     pub max_pages: u32,
     pub max_pixels: u64,
     pub max_text_bytes: usize,
+    pub skip_text_extraction: bool,
 }
 
 impl Default for InspectionLimits {
@@ -21,6 +22,7 @@ impl Default for InspectionLimits {
             max_pages: 100,
             max_pixels: 50_000_000,
             max_text_bytes: 512 * 1024,
+            skip_text_extraction: false,
         }
     }
 }
@@ -82,8 +84,12 @@ pub fn inspect_file(path: &Path, limits: &InspectionLimits) -> Result<Inspection
     let sha256 = hex::encode(hasher.finalize());
 
     if detected_mime == "application/pdf" {
-        let (page_count, extracted_text, text_truncated, requires_ocr) =
-            inspect_pdf_safe(path, limits.max_pages, limits.max_text_bytes)?;
+        let (page_count, extracted_text, text_truncated, requires_ocr) = inspect_pdf_safe(
+            path,
+            limits.max_pages,
+            limits.max_text_bytes,
+            limits.skip_text_extraction,
+        )?;
 
         return Ok(InspectionResult {
             sha256,
@@ -130,6 +136,7 @@ fn inspect_pdf_safe(
     path: &Path,
     max_pages: u32,
     max_text_bytes: usize,
+    skip_text_extraction: bool,
 ) -> Result<(u32, String, bool, bool), IngestError> {
     let path_for_lopdf = path.to_path_buf();
     let doc_res = std::panic::catch_unwind(move || lopdf::Document::load(&path_for_lopdf));
@@ -157,6 +164,10 @@ fn inspect_pdf_safe(
             pages: page_count,
             limit: max_pages,
         });
+    }
+
+    if skip_text_extraction {
+        return Ok((page_count, String::new(), false, true));
     }
 
     let path_owned = path.to_path_buf();
@@ -333,5 +344,58 @@ mod tests {
             let err2 = resolve_staged_file(&uri_link, &canonical_staging).unwrap_err();
             assert!(matches!(err2, IngestError::PathOutsideStaging));
         }
+    }
+
+    #[test]
+    fn skip_text_extraction_fast_path_preserves_page_limit() {
+        use lopdf::dictionary;
+
+        let dir = TempDir::new().unwrap();
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let p1 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        let p2 = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![p1.into(), p2.into()],
+                "Count" => 2,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let pdf_path = dir.path().join("two_pages.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let limits = InspectionLimits {
+            skip_text_extraction: true,
+            max_pages: 10,
+            ..Default::default()
+        };
+        let res = inspect_file(&pdf_path, &limits).unwrap();
+        assert_eq!(res.page_count, 2);
+        assert!(res.extracted_text.is_empty());
+        assert!(res.requires_ocr);
+
+        let strict_limits = InspectionLimits {
+            skip_text_extraction: true,
+            max_pages: 1,
+            ..Default::default()
+        };
+        let err = inspect_file(&pdf_path, &strict_limits).unwrap_err();
+        assert!(matches!(err, IngestError::TooManyPages { pages: 2, limit: 1 }));
     }
 }

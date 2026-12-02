@@ -31,6 +31,7 @@ message InspectAndPrepareRequest {
   uint32 max_pages = 4;       // default 100
   uint64 max_pixels = 5;      // default 50_000_000 (anti-decompression bomb)
   uint32 max_text_bytes = 6;  // default 524_288 (512 KiB)
+  bool skip_text_extraction = 7; // Skip pdf_extract when target block does not use extracted text
 }
 
 message InspectAndPrepareResponse {
@@ -58,6 +59,7 @@ message DescribeResponse {
   string description = 3;
   repeated string supported_mimes = 4;
   string output_json_schema = 5; // Auto-generated via Pydantic model_json_schema(mode="serialization")
+  bool needs_text = 6;           // True if block consumes pre_extracted_text from Rust ingest
 }
 
 message ExtractRequest {

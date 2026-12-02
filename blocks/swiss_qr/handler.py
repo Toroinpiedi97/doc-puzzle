@@ -129,6 +129,10 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
         return "Estrazione e validazione SIX Swiss QR-Bill (SPC 0200) da PDF e immagini"
 
     @property
+    def needs_text(self) -> bool:
+        return False
+
+    @property
     def supported_mimes(self) -> list[str]:
         return ["application/pdf", "image/png", "image/jpeg", "image/webp"]
 
@@ -137,13 +141,11 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
         return SwissQRBillSchema
 
     def process(self, ctx: BlockContext) -> BlockOutput[SwissQRBillSchema]:
-        images = self._load_candidate_images(str(ctx.file_path), ctx.mime)
-
         raw_payload: Optional[str] = None
-        for img in images:
+        for gray_img in self._iter_candidate_images(str(ctx.file_path), ctx.mime):
             if not ctx.is_active():
                 break
-            data = self._decode_qr(img)
+            data = self._decode_qr(gray_img)
             if data and data.startswith("SPC\n"):
                 raw_payload = data
                 break
@@ -157,7 +159,7 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
         bill = self._parse_spc_payload(raw_payload)
         return BlockOutput(data=bill, confidence=1.0)
 
-    def _load_candidate_images(self, file_path: str, mime: str) -> list[np.ndarray]:
+    def _iter_candidate_images(self, file_path: str, mime: str):
         if mime == "application/pdf":
             with _PDFIUM_LOCK:
                 pdf = None
@@ -171,27 +173,11 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
                     if total_pages > 1:
                         page_indices.append(0)
 
-                    rendered: list[np.ndarray] = []
+                    # Render lazily: in ~95% of Swiss QR bills the QR is on the last page,
+                    # so page 0 is never rendered unless the last page misses.
                     for idx in page_indices:
-                        page = pdf[idx]
-                        try:
-                            w_pt, h_pt = page.get_size()
-                            if w_pt <= 0 or h_pt <= 0 or w_pt > _MAX_MEDIABOX_PTS or h_pt > _MAX_MEDIABOX_PTS:
-                                raise InvalidInputBlockError(
-                                    "MediaBox PDF fuori dai limiti consentiti",
-                                    code="PDF_MEDIABOX_TOO_LARGE",
-                                )
-                            scale = _DEFAULT_RENDER_SCALE
-                            est_pixels = (w_pt * scale) * (h_pt * scale)
-                            if est_pixels > _MAX_RENDER_PIXELS:
-                                scale = math.sqrt(_MAX_RENDER_PIXELS / (w_pt * h_pt))
-
-                            bitmap = page.render(scale=scale)
-                            pil_img = bitmap.to_pil()
-                            rendered.append(cv2.cvtColor(np.array(pil_img), cv2.COLOR_RGB2BGR))
-                        finally:
-                            page.close()
-                    return rendered
+                        yield self._render_pdf_page_gray(pdf, idx)
+                    return
                 except InvalidInputBlockError:
                     raise
                 except Exception as exc:
@@ -200,36 +186,55 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
                     if pdf is not None:
                         pdf.close()
 
-        img = cv2.imread(file_path)
-        if img is None:
+        gray = cv2.imread(file_path, cv2.IMREAD_GRAYSCALE)
+        if gray is None:
             raise InvalidInputBlockError("Impossibile decodificare l'immagine", code="IMAGE_DECODE_FAILED")
-        return [img]
+        yield gray
 
-    def _decode_qr(self, img: np.ndarray) -> Optional[str]:
-        # Primary: zxing-cpp handles dense Swiss QR codes with central cross reliably.
-        rgb = cv2.cvtColor(img, cv2.COLOR_BGR2RGB)
-        for barcode in zxingcpp.read_barcodes(rgb):
-            if barcode.text:
-                normalized = barcode.text.replace("\r\n", "\n")
-                if normalized.startswith("SPC\n"):
-                    return normalized
+    def _render_pdf_page_gray(self, pdf: pdfium.PdfDocument, idx: int) -> np.ndarray:
+        page = pdf[idx]
+        try:
+            w_pt, h_pt = page.get_size()
+            if w_pt <= 0 or h_pt <= 0 or w_pt > _MAX_MEDIABOX_PTS or h_pt > _MAX_MEDIABOX_PTS:
+                raise InvalidInputBlockError(
+                    "MediaBox PDF fuori dai limiti consentiti",
+                    code="PDF_MEDIABOX_TOO_LARGE",
+                )
+            scale = _DEFAULT_RENDER_SCALE
+            est_pixels = (w_pt * scale) * (h_pt * scale)
+            if est_pixels > _MAX_RENDER_PIXELS:
+                scale = math.sqrt(_MAX_RENDER_PIXELS / (w_pt * h_pt))
 
-        h, _ = img.shape[:2]
-        bottom_half = rgb[int(h * 0.45) :, :]
-        for barcode in zxingcpp.read_barcodes(bottom_half):
-            if barcode.text:
-                normalized = barcode.text.replace("\r\n", "\n")
-                if normalized.startswith("SPC\n"):
-                    return normalized
+            bitmap = page.render(scale=scale, grayscale=True)
+            try:
+                arr = bitmap.to_numpy()
+                return arr.copy()
+            finally:
+                bitmap.close()
+        finally:
+            page.close()
+
+    def _decode_qr(self, gray: np.ndarray) -> Optional[str]:
+        h, _ = gray.shape[:2]
+        bottom_half = gray[int(h * 0.45) :, :]
+
+        # Fast path: SIX QR-Bill sits in the bottom 105mm; restrict zxing to QRCode only.
+        for candidate in (bottom_half, gray):
+            for barcode in zxingcpp.read_barcodes(candidate, formats=zxingcpp.BarcodeFormat.QRCode):
+                if barcode.text:
+                    normalized = barcode.text.replace("\r\n", "\n")
+                    if normalized.startswith("SPC\n"):
+                        return normalized
 
         # Fallback: per-call cv2.QRCodeDetector (thread-safe).
         detector = cv2.QRCodeDetector()
-        data, _, _ = detector.detectAndDecode(img)
-        if data:
-            return data.replace("\r\n", "\n")
-
-        data, _, _ = detector.detectAndDecode(img[int(h * 0.45) :, :])
-        return data.replace("\r\n", "\n") if data else None
+        for candidate in (bottom_half, gray):
+            data, _, _ = detector.detectAndDecode(candidate)
+            if data:
+                normalized = data.replace("\r\n", "\n")
+                if normalized.startswith("SPC\n"):
+                    return normalized
+        return None
 
     def _parse_spc_payload(self, raw: str) -> SwissQRBillSchema:
         lines = raw.split("\n")

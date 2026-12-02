@@ -76,6 +76,11 @@ class BaseExtractionBlock(ABC, Generic[TOutput]):
         return ""
 
     @property
+    def needs_text(self) -> bool:
+        """Indica se il blocco richiede testo pre-estratto da rust-ingest."""
+        return True
+
+    @property
     @abstractmethod
     def supported_mimes(self) -> list[str]:
         """Tipi MIME supportati dal blocco."""

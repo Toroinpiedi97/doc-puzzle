@@ -117,6 +117,28 @@ func TestGatewaySyncExtractAsyncSSEMultiTokenAndCancel(t *testing.T) {
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 on /v1/extract, got %d: %s", rec.Code, rec.Body.String())
 	}
+	if st := rec.Header().Get("Server-Timing"); !strings.Contains(st, "upload;dur=") || !strings.Contains(st, "cache;desc=") {
+		t.Fatalf("expected Server-Timing header, got %q", st)
+	}
+
+	// Verify GET /v1/metrics JSON and Prometheus
+	mReq := httptest.NewRequest(http.MethodGet, "/v1/metrics", nil)
+	mReq.Host = "127.0.0.1:8080"
+	mReq.Header.Set("Authorization", "Bearer tok-a")
+	mRec := httptest.NewRecorder()
+	handler.ServeHTTP(mRec, mReq)
+	if mRec.Code != http.StatusOK || !strings.Contains(mRec.Body.String(), `"jobs_total":1`) {
+		t.Fatalf("unexpected /v1/metrics JSON: %d %s", mRec.Code, mRec.Body.String())
+	}
+
+	pReq := httptest.NewRequest(http.MethodGet, "/v1/metrics?format=prometheus", nil)
+	pReq.Host = "127.0.0.1:8080"
+	pReq.Header.Set("Authorization", "Bearer tok-a")
+	pRec := httptest.NewRecorder()
+	handler.ServeHTTP(pRec, pReq)
+	if pRec.Code != http.StatusOK || !strings.Contains(pRec.Body.String(), "doc_puzzle_jobs_total 1") {
+		t.Fatalf("unexpected /v1/metrics?format=prometheus: %d %s", pRec.Code, pRec.Body.String())
+	}
 
 	// 2. Async POST /v1/jobs + SSE stream via one-time ticket + multi-token 404 isolation
 	body2, ctype2 := buildMultipartBody(t, "swiss_qr_v1", []byte("png-bytes-2"))
