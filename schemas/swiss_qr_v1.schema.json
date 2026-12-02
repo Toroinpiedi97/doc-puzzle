@@ -1,0 +1,130 @@
+{
+  "$defs": {
+    "PartyAddress": {
+      "properties": {
+        "address_type": {
+          "enum": [
+            "S",
+            "K"
+          ],
+          "title": "Address Type",
+          "type": "string"
+        },
+        "city": {
+          "default": "",
+          "maxLength": 35,
+          "title": "City",
+          "type": "string"
+        },
+        "country": {
+          "pattern": "^[A-Z]{2}$",
+          "title": "Country",
+          "type": "string"
+        },
+        "line1": {
+          "default": "",
+          "maxLength": 70,
+          "title": "Line1",
+          "type": "string"
+        },
+        "line2": {
+          "default": "",
+          "maxLength": 70,
+          "title": "Line2",
+          "type": "string"
+        },
+        "name": {
+          "maxLength": 70,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "postal_code": {
+          "default": "",
+          "maxLength": 16,
+          "title": "Postal Code",
+          "type": "string"
+        }
+      },
+      "required": [
+        "address_type",
+        "name",
+        "country"
+      ],
+      "title": "PartyAddress",
+      "type": "object"
+    }
+  },
+  "properties": {
+    "amount": {
+      "anyOf": [
+        {
+          "type": "string"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "Amount"
+    },
+    "creditor": {
+      "$ref": "#/$defs/PartyAddress"
+    },
+    "currency": {
+      "enum": [
+        "CHF",
+        "EUR"
+      ],
+      "title": "Currency",
+      "type": "string"
+    },
+    "debtor": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/PartyAddress"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "iban": {
+      "title": "Iban",
+      "type": "string"
+    },
+    "is_qr_iban": {
+      "title": "Is Qr Iban",
+      "type": "boolean"
+    },
+    "reference": {
+      "default": "",
+      "title": "Reference",
+      "type": "string"
+    },
+    "reference_type": {
+      "enum": [
+        "QRR",
+        "SCOR",
+        "NON"
+      ],
+      "title": "Reference Type",
+      "type": "string"
+    },
+    "unstructured_message": {
+      "default": "",
+      "title": "Unstructured Message",
+      "type": "string"
+    }
+  },
+  "required": [
+    "iban",
+    "is_qr_iban",
+    "creditor",
+    "currency",
+    "reference_type"
+  ],
+  "title": "SwissQRBillSchema",
+  "type": "object"
+}

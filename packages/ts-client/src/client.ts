@@ -1,0 +1,568 @@
+import { DocPuzzleError } from "./errors";
+import type {
+  BlockDescriptor,
+  BlockPayloadMap,
+  CreateJobResponse,
+  HealthResponse,
+  JobCompletedEvent,
+  JobEvent,
+  JobProgressEvent,
+  KnownBlockName,
+  SyncExtractResponse,
+} from "./types";
+
+export interface DocPuzzleClientOptions {
+  baseUrl: string;
+  token?: string;
+  getHeaders?: () => Record<string, string> | Promise<Record<string, string>>;
+  fetchImpl?: typeof fetch;
+  uploadTimeoutMs?: number;
+  watchTimeoutMs?: number;
+  maxReconnectAttempts?: number;
+  reconnectBaseDelayMs?: number;
+}
+
+export interface ExtractSyncOptions<TPayload = unknown> {
+  file: File | Blob;
+  filename?: string;
+  blockName: string;
+  hints?: Record<string, string>;
+  parsePayload?: (raw: unknown) => TPayload;
+  signal?: AbortSignal;
+}
+
+export interface SubmitJobOptions {
+  file: File | Blob;
+  filename?: string;
+  blockName: string;
+  hints?: Record<string, string>;
+  idempotencyKey?: string;
+  signal?: AbortSignal;
+}
+
+export interface WatchJobOptions<TPayload> {
+  jobId: string;
+  onEvent?: (event: JobEvent<TPayload>) => void;
+  onReconnect?: (attempt: number, delayMs: number) => void;
+  parsePayload?: (raw: unknown) => TPayload;
+  signal?: AbortSignal;
+}
+
+export class DocPuzzleClient {
+  private readonly baseUrl: string;
+  private readonly token?: string;
+  private readonly getHeaders?: DocPuzzleClientOptions["getHeaders"];
+  private readonly fetchImpl: typeof fetch;
+  private readonly uploadTimeoutMs: number;
+  private readonly watchTimeoutMs: number;
+  private readonly maxReconnectAttempts: number;
+  private readonly reconnectBaseDelayMs: number;
+
+  constructor(options: DocPuzzleClientOptions) {
+    this.baseUrl = options.baseUrl.replace(/\/+$/, "");
+    this.token = options.token;
+    this.getHeaders = options.getHeaders;
+    this.fetchImpl = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
+    this.uploadTimeoutMs = options.uploadTimeoutMs ?? 30_000;
+    this.watchTimeoutMs = options.watchTimeoutMs ?? 130_000;
+    this.maxReconnectAttempts = options.maxReconnectAttempts ?? 5;
+    this.reconnectBaseDelayMs = options.reconnectBaseDelayMs ?? 400;
+  }
+
+  private async buildHeaders(extra?: Record<string, string>): Promise<Record<string, string>> {
+    const headers: Record<string, string> = {};
+    if (this.token) {
+      headers["Authorization"] = `Bearer ${this.token}`;
+    }
+    if (this.getHeaders) {
+      Object.assign(headers, await this.getHeaders());
+    }
+    if (extra) {
+      Object.assign(headers, extra);
+    }
+    return headers;
+  }
+
+  public async health(signal?: AbortSignal): Promise<HealthResponse> {
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/health`, {
+      method: "GET",
+      headers: await this.buildHeaders(),
+      signal,
+    });
+    if (!res.ok) {
+      throw await httpResponseToError(res);
+    }
+    return (await res.json()) as HealthResponse;
+  }
+
+  public async listBlocks(signal?: AbortSignal): Promise<BlockDescriptor[]> {
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/blocks`, {
+      method: "GET",
+      headers: await this.buildHeaders(),
+      signal,
+    });
+    if (!res.ok) {
+      throw await httpResponseToError(res);
+    }
+    const data = (await res.json()) as { blocks: BlockDescriptor[] };
+    return data.blocks ?? [];
+  }
+
+  public async extractSync<TPayload = unknown>(
+    options: ExtractSyncOptions<TPayload>,
+  ): Promise<SyncExtractResponse<TPayload>> {
+    const form = buildUploadForm(options);
+    const { signal, cleanup, isTimedOut } = createTimeoutSignal(
+      this.uploadTimeoutMs,
+      options.signal,
+    );
+
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/extract`, {
+        method: "POST",
+        headers: await this.buildHeaders(),
+        body: form,
+        signal,
+      });
+
+      if (!response.ok) {
+        throw await httpResponseToError(response);
+      }
+
+      const raw = (await response.json()) as SyncExtractResponse<unknown>;
+      const parsedPayload = options.parsePayload
+        ? options.parsePayload(raw.payload)
+        : (raw.payload as TPayload);
+
+      return { ...raw, payload: parsedPayload };
+    } catch (err) {
+      throw normalizeFetchError(err, isTimedOut(), options.signal?.aborted, this.uploadTimeoutMs);
+    } finally {
+      cleanup();
+    }
+  }
+
+  public async submitJob(options: SubmitJobOptions): Promise<string> {
+    const form = buildUploadForm(options);
+    const extra: Record<string, string> = {};
+    if (options.idempotencyKey) {
+      extra["Idempotency-Key"] = options.idempotencyKey;
+    }
+
+    const { signal, cleanup, isTimedOut } = createTimeoutSignal(
+      this.uploadTimeoutMs,
+      options.signal,
+    );
+
+    try {
+      const response = await this.fetchImpl(`${this.baseUrl}/v1/jobs`, {
+        method: "POST",
+        headers: await this.buildHeaders(extra),
+        body: form,
+        signal,
+      });
+
+      if (!response.ok) {
+        throw await httpResponseToError(response);
+      }
+
+      const data = (await response.json()) as Partial<CreateJobResponse>;
+      if (!data.job_id) {
+        throw new DocPuzzleError({
+          code: "HTTP_ERROR",
+          message: "Risposta gateway priva di job_id",
+          retryable: false,
+        });
+      }
+      return data.job_id;
+    } catch (err) {
+      throw normalizeFetchError(err, isTimedOut(), options.signal?.aborted, this.uploadTimeoutMs);
+    } finally {
+      cleanup();
+    }
+  }
+
+  public async getJob<TPayload = unknown>(
+    jobId: string,
+    signal?: AbortSignal,
+  ): Promise<JobEvent<TPayload>> {
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/jobs/${encodeURIComponent(jobId)}`, {
+      method: "GET",
+      headers: await this.buildHeaders(),
+      signal,
+    });
+    if (!res.ok) {
+      throw await httpResponseToError(res, jobId);
+    }
+    return (await res.json()) as JobEvent<TPayload>;
+  }
+
+  public async cancelJob(jobId: string): Promise<void> {
+    await this.fetchImpl(`${this.baseUrl}/v1/jobs/${encodeURIComponent(jobId)}`, {
+      method: "DELETE",
+      headers: await this.buildHeaders(),
+    }).catch(() => {});
+  }
+
+  public async watchJob<TPayload = unknown>(
+    options: WatchJobOptions<TPayload>,
+  ): Promise<JobCompletedEvent<TPayload>> {
+    const { signal, cleanup, isTimedOut } = createTimeoutSignal(
+      this.watchTimeoutMs,
+      options.signal,
+    );
+
+    let lastSeq = 0;
+    let attempt = 0;
+
+    try {
+      while (true) {
+        if (signal.aborted) {
+          throw new DocPuzzleError({
+            code: isTimedOut() ? "WATCH_TIMEOUT" : "ABORTED",
+            message: isTimedOut() ? "Timeout ascolto job" : "Ascolto annullato dal client",
+            retryable: isTimedOut(),
+            jobId: options.jobId,
+          });
+        }
+
+        try {
+          const url = `${this.baseUrl}/v1/jobs/${encodeURIComponent(options.jobId)}/stream?after=${lastSeq}`;
+          const res = await this.fetchImpl(url, {
+            method: "GET",
+            headers: await this.buildHeaders({ Accept: "text/event-stream" }),
+            signal,
+          });
+
+          if (!res.ok) {
+            throw await httpResponseToError(res, options.jobId);
+          }
+          if (!res.body) {
+            throw new DocPuzzleError({
+              code: "SSE_UNAVAILABLE",
+              message: "Stream SSE privo di body",
+              retryable: true,
+              jobId: options.jobId,
+            });
+          }
+
+          const reader = res.body.getReader();
+          const decoder = new TextDecoder();
+          let buffer = "";
+
+          while (true) {
+            const { value, done } = await reader.read();
+            if (done) break;
+            buffer += decoder.decode(value, { stream: true });
+
+            const frames = buffer.split("\n\n");
+            buffer = frames.pop() ?? "";
+
+            for (const frame of frames) {
+              const dataLines = frame
+                .split("\n")
+                .filter((line) => line.startsWith("data:"))
+                .map((line) => line.slice(5).trimStart());
+
+              if (dataLines.length === 0) continue;
+
+              const rawJson = dataLines.join("\n");
+              let parsed: JobEvent<unknown>;
+              try {
+                parsed = JSON.parse(rawJson) as JobEvent<unknown>;
+              } catch (err) {
+                throw new DocPuzzleError({
+                  code: "SSE_MALFORMED_FRAME",
+                  message: "Frame SSE JSON non valido",
+                  retryable: false,
+                  jobId: options.jobId,
+                  cause: err,
+                });
+              }
+
+              // Reset reconnect counter only after a valid frame
+              attempt = 0;
+              if (parsed.seq <= lastSeq) continue;
+              lastSeq = parsed.seq;
+
+              if (parsed.status === "COMPLETED") {
+                const payload = options.parsePayload
+                  ? options.parsePayload(parsed.payload)
+                  : (parsed.payload as TPayload);
+                const completed: JobCompletedEvent<TPayload> = { ...parsed, payload };
+                options.onEvent?.(completed);
+                return completed;
+              }
+
+              if (parsed.status === "FAILED" || parsed.status === "CANCELED") {
+                options.onEvent?.(parsed);
+                throw new DocPuzzleError({
+                  code: parsed.error_code || (parsed.status === "CANCELED" ? "ABORTED" : "PIPELINE_FAILED"),
+                  message: parsed.error_message || "Elaborazione fallita",
+                  retryable: parsed.retryable,
+                  jobId: options.jobId,
+                });
+              }
+
+              options.onEvent?.(parsed);
+            }
+          }
+
+          // Stream closed before terminal event; check polling snapshot once
+          const snap = await this.getJob<unknown>(options.jobId, signal);
+          if (snap.status === "COMPLETED") {
+            const payload = options.parsePayload
+              ? options.parsePayload(snap.payload)
+              : (snap.payload as TPayload);
+            const completed: JobCompletedEvent<TPayload> = { ...snap, payload };
+            options.onEvent?.(completed);
+            return completed;
+          }
+          if (snap.status === "FAILED" || snap.status === "CANCELED") {
+            options.onEvent?.(snap);
+            throw new DocPuzzleError({
+              code: snap.error_code || "PIPELINE_FAILED",
+              message: snap.error_message || "Elaborazione fallita",
+              retryable: snap.retryable,
+              jobId: options.jobId,
+            });
+          }
+
+          throw new DocPuzzleError({
+            code: "SSE_UNAVAILABLE",
+            message: "Stream SSE chiuso prima del completamento",
+            retryable: true,
+            jobId: options.jobId,
+          });
+        } catch (err) {
+          if (err instanceof DocPuzzleError && !err.retryable) {
+            throw err;
+          }
+          if (signal.aborted) {
+            throw new DocPuzzleError({
+              code: isTimedOut() ? "WATCH_TIMEOUT" : "ABORTED",
+              message: isTimedOut() ? "Timeout ascolto job" : "Ascolto annullato dal client",
+              retryable: isTimedOut(),
+              jobId: options.jobId,
+              cause: err,
+            });
+          }
+
+          if (attempt >= this.maxReconnectAttempts) {
+            throw new DocPuzzleError({
+              code: "SSE_RECONNECT_EXHAUSTED",
+              message: `Stream SSE interrotto dopo ${attempt} tentativi`,
+              retryable: true,
+              jobId: options.jobId,
+              cause: err,
+            });
+          }
+
+          attempt += 1;
+          const base = this.reconnectBaseDelayMs * 2 ** (attempt - 1);
+          const jitter = Math.floor(Math.random() * 150);
+          const delayMs = Math.min(base + jitter, 10_000);
+          options.onReconnect?.(attempt, delayMs);
+          await sleepAbortable(delayMs, signal);
+        }
+      }
+    } finally {
+      cleanup();
+    }
+  }
+
+  public async processKnownBlock<K extends KnownBlockName>(params: {
+    file: File | Blob;
+    filename?: string;
+    blockName: K;
+    hints?: Record<string, string>;
+    idempotencyKey?: string;
+    parsePayload?: (raw: unknown) => BlockPayloadMap[K];
+    onProgress?: (event: JobProgressEvent) => void;
+    onReconnect?: (attempt: number, delayMs: number) => void;
+    signal?: AbortSignal;
+  }): Promise<JobCompletedEvent<BlockPayloadMap[K]>> {
+    return this.processFile<BlockPayloadMap[K]>(params);
+  }
+
+  public async processFile<TPayload = unknown>(params: {
+    file: File | Blob;
+    filename?: string;
+    blockName: string;
+    hints?: Record<string, string>;
+    idempotencyKey?: string;
+    parsePayload?: (raw: unknown) => TPayload;
+    onProgress?: (event: JobProgressEvent) => void;
+    onReconnect?: (attempt: number, delayMs: number) => void;
+    signal?: AbortSignal;
+  }): Promise<JobCompletedEvent<TPayload>> {
+    const jobId = await this.submitJob({
+      file: params.file,
+      filename: params.filename,
+      blockName: params.blockName,
+      hints: params.hints,
+      idempotencyKey: params.idempotencyKey,
+      signal: params.signal,
+    });
+
+    const onAbort = () => {
+      void this.cancelJob(jobId);
+    };
+    params.signal?.addEventListener("abort", onAbort, { once: true });
+
+    try {
+      return await this.watchJob<TPayload>({
+        jobId,
+        parsePayload: params.parsePayload,
+        onReconnect: params.onReconnect,
+        signal: params.signal,
+        onEvent: (ev) => {
+          if (ev.status === "QUEUED" || ev.status === "PROCESSING") {
+            params.onProgress?.(ev);
+          }
+        },
+      });
+    } finally {
+      params.signal?.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+function buildUploadForm(options: {
+  file: File | Blob;
+  filename?: string;
+  blockName: string;
+  hints?: Record<string, string>;
+}): FormData {
+  if (!options.blockName.trim()) {
+    throw new DocPuzzleError({
+      code: "INVALID_ARGUMENT",
+      message: "blockName obbligatorio",
+      retryable: false,
+    });
+  }
+  if (options.file.size === 0) {
+    throw new DocPuzzleError({
+      code: "INVALID_ARGUMENT",
+      message: "Impossibile inviare un file vuoto",
+      retryable: false,
+    });
+  }
+
+  const form = new FormData();
+  // Send block_name and hints BEFORE file so Go MultipartReader can route early
+  form.append("block_name", options.blockName);
+  if (options.hints && Object.keys(options.hints).length > 0) {
+    form.append("hints", JSON.stringify(options.hints));
+  }
+  const resolvedName =
+    options.filename ?? (typeof File !== "undefined" && options.file instanceof File ? options.file.name : "document.bin");
+  form.append("file", options.file, resolvedName);
+  return form;
+}
+
+async function httpResponseToError(response: Response, jobId?: string): Promise<DocPuzzleError> {
+  const retryable = response.status === 429 || response.status === 503 || response.status === 504;
+  const text = (await response.text().catch(() => "")).trim();
+  try {
+    const parsed = JSON.parse(text) as { error_code?: string; error_message?: string; retryable?: boolean };
+    if (parsed.error_code) {
+      return new DocPuzzleError({
+        code: parsed.error_code,
+        message: parsed.error_message || `Errore HTTP ${response.status}`,
+        httpStatus: response.status,
+        retryable: parsed.retryable ?? retryable,
+        jobId,
+      });
+    }
+  } catch {
+    // plain text body
+  }
+  return new DocPuzzleError({
+    code: "HTTP_ERROR",
+    message: text || `Errore HTTP ${response.status}`,
+    httpStatus: response.status,
+    retryable,
+    jobId,
+  });
+}
+
+function normalizeFetchError(
+  err: unknown,
+  timedOut: boolean,
+  clientAborted: boolean | undefined,
+  timeoutMs: number,
+): DocPuzzleError {
+  if (err instanceof DocPuzzleError) return err;
+  if (timedOut) {
+    return new DocPuzzleError({
+      code: "UPLOAD_TIMEOUT",
+      message: `Upload scaduto dopo ${timeoutMs}ms`,
+      retryable: true,
+      cause: err,
+    });
+  }
+  if (clientAborted) {
+    return new DocPuzzleError({
+      code: "ABORTED",
+      message: "Richiesta annullata dal client",
+      retryable: false,
+      cause: err,
+    });
+  }
+  return new DocPuzzleError({
+    code: "NETWORK_ERROR",
+    message: "Impossibile raggiungere il motore Doc-Puzzle",
+    retryable: true,
+    cause: err,
+  });
+}
+
+function createTimeoutSignal(
+  timeoutMs: number,
+  external?: AbortSignal,
+): { signal: AbortSignal; cleanup: () => void; isTimedOut: () => boolean } {
+  const controller = new AbortController();
+  let timedOut = false;
+
+  const onExternalAbort = () => controller.abort(external?.reason);
+  if (external) {
+    if (external.aborted) {
+      controller.abort(external.reason);
+    } else {
+      external.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
+
+  const timer = setTimeout(() => {
+    timedOut = true;
+    controller.abort(new Error("timeout"));
+  }, timeoutMs);
+
+  return {
+    signal: controller.signal,
+    isTimedOut: () => timedOut,
+    cleanup: () => {
+      clearTimeout(timer);
+      external?.removeEventListener("abort", onExternalAbort);
+    },
+  };
+}
+
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal.aborted) {
+      reject(signal.reason);
+      return;
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal.reason);
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
