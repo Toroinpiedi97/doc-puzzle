@@ -1,0 +1,216 @@
+mod config;
+mod errors;
+mod processor;
+mod security;
+
+use crate::config::IngestConfig;
+use crate::errors::IngestError;
+use crate::processor::InspectionLimits;
+use crate::security::{make_auth_interceptor, resolve_staged_file};
+use pb::ingest_service_server::{IngestService, IngestServiceServer};
+use pb::{DomainError, ErrorKind, InspectAndPrepareRequest, InspectAndPrepareResponse};
+use serde::Serialize;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use tokio::net::TcpListener;
+use tokio::sync::Notify;
+use tokio_stream::wrappers::TcpListenerStream;
+use tonic::{transport::Server, Request, Response, Status};
+use tracing::{error, info, warn};
+
+pub mod pb {
+    tonic::include_proto!("puzzle.v1");
+}
+
+#[derive(Serialize)]
+struct ReadyBanner {
+    puzzle_ready: bool,
+    service: &'static str,
+    port: u16,
+    pid: u32,
+}
+
+struct IngestServer {
+    canonical_staging_dir: PathBuf,
+}
+
+#[tonic::async_trait]
+impl IngestService for IngestServer {
+    async fn inspect_and_prepare(
+        &self,
+        request: Request<InspectAndPrepareRequest>,
+    ) -> Result<Response<InspectAndPrepareResponse>, Status> {
+        let req = request.into_inner();
+        let staging_dir = self.canonical_staging_dir.clone();
+        let defaults = InspectionLimits::default();
+        let limits = InspectionLimits {
+            max_bytes: if req.max_bytes == 0 {
+                defaults.max_bytes
+            } else {
+                req.max_bytes
+            },
+            max_pages: if req.max_pages == 0 {
+                defaults.max_pages
+            } else {
+                req.max_pages
+            },
+            max_pixels: if req.max_pixels == 0 {
+                defaults.max_pixels
+            } else {
+                req.max_pixels
+            },
+            max_text_bytes: if req.max_text_bytes == 0 {
+                defaults.max_text_bytes
+            } else {
+                req.max_text_bytes as usize
+            },
+        };
+
+        let file_uri = req.file_uri.clone();
+        let job_id = req.job_id.clone();
+
+        let outcome = tokio::task::spawn_blocking(move || {
+            let safe_path = resolve_staged_file(&file_uri, &staging_dir)?;
+            processor::inspect_file(&safe_path, &limits)
+        })
+        .await
+        .map_err(|join_err| {
+            error!(job_id = %job_id, error = %join_err, "Worker panic in spawn_blocking");
+            Status::internal("Errore interno thread di elaborazione")
+        })?;
+
+        match outcome {
+            Ok(res) => {
+                info!(
+                    job_id = %req.job_id,
+                    mime = %res.mime,
+                    pages = res.page_count,
+                    ocr = res.requires_ocr,
+                    "Ingest OK"
+                );
+                Ok(Response::new(InspectAndPrepareResponse {
+                    sha256: res.sha256,
+                    detected_mime: res.mime,
+                    extracted_text: res.extracted_text,
+                    text_truncated: res.text_truncated,
+                    requires_ocr: res.requires_ocr,
+                    page_count: res.page_count,
+                    image_width: res.image_width,
+                    image_height: res.image_height,
+                    error: None,
+                }))
+            }
+            Err(err) => {
+                warn!(job_id = %req.job_id, code = %err.code(), "Ingest rifiutato");
+                let kind = map_error_kind(&err);
+                Ok(Response::new(InspectAndPrepareResponse {
+                    error: Some(DomainError {
+                        kind: kind as i32,
+                        code: err.code().to_string(),
+                        message: err.to_string(),
+                    }),
+                    ..Default::default()
+                }))
+            }
+        }
+    }
+}
+
+fn map_error_kind(err: &IngestError) -> ErrorKind {
+    match err {
+        IngestError::PathOutsideStaging => ErrorKind::Security,
+        IngestError::SizeViolation { .. }
+        | IngestError::ImageTooLarge { .. }
+        | IngestError::TooManyPages { .. } => ErrorKind::LimitExceeded,
+        IngestError::Io(_) if err.is_retryable_io() => ErrorKind::Transient,
+        IngestError::Io(_)
+        | IngestError::InvalidUri(_)
+        | IngestError::UnsupportedMime(_)
+        | IngestError::PdfEncrypted
+        | IngestError::PdfCorrupted(_) => ErrorKind::InvalidFile,
+    }
+}
+
+fn spawn_stdin_eof_watchdog(notify: Arc<Notify>) {
+    std::thread::Builder::new()
+        .name("stdin-eof-watchdog".into())
+        .spawn(move || {
+            let mut buf = [0u8; 64];
+            let mut stdin = std::io::stdin().lock();
+            loop {
+                match stdin.read(&mut buf) {
+                    Ok(0) | Err(_) => {
+                        notify.notify_waiters();
+                        break;
+                    }
+                    Ok(_) => {}
+                }
+            }
+        })
+        .ok();
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    // All logs strictly to stderr so stdout remains clean for the ready handshake.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .with_env_filter(
+            tracing_subscriber::EnvFilter::try_from_default_env()
+                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+        )
+        .init();
+
+    let cfg = IngestConfig::from_args_and_env()?;
+    let bind_addr: SocketAddr = format!("127.0.0.1:{}", cfg.port).parse()?;
+    let listener = TcpListener::bind(bind_addr).await?;
+    let local_port = listener.local_addr()?.port();
+    let incoming = TcpListenerStream::new(listener);
+
+    let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
+    health_reporter
+        .set_serving::<IngestServiceServer<IngestServer>>()
+        .await;
+
+    let shutdown_notify = Arc::new(Notify::new());
+    spawn_stdin_eof_watchdog(Arc::clone(&shutdown_notify));
+
+    let interceptor = make_auth_interceptor(cfg.internal_token);
+    let ingest_svc = IngestServiceServer::new(IngestServer {
+        canonical_staging_dir: cfg.staging_dir,
+    })
+    .max_decoding_message_size(8 * 1024 * 1024)
+    .max_encoding_message_size(8 * 1024 * 1024);
+    let ingest_svc = tonic::service::interceptor::InterceptedService::new(ingest_svc, interceptor);
+
+    let banner = serde_json::to_string(&ReadyBanner {
+        puzzle_ready: true,
+        service: "rust-ingest",
+        port: local_port,
+        pid: std::process::id(),
+    })?;
+    println!("{banner}");
+    use std::io::Write;
+    let _ = std::io::stdout().flush();
+
+    info!(port = local_port, "Rust IngestService in ascolto");
+
+    Server::builder()
+        .add_service(health_service)
+        .add_service(ingest_svc)
+        .serve_with_incoming_shutdown(incoming, async move {
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {
+                    info!("Shutdown segnale ricevuto, chiusura Rust Ingest...");
+                }
+                _ = shutdown_notify.notified() => {
+                    info!("Stdin EOF rilevato, chiusura Rust Ingest...");
+                }
+            }
+        })
+        .await?;
+
+    Ok(())
+}

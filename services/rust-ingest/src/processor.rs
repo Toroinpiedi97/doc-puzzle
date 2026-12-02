@@ -1,0 +1,318 @@
+use crate::errors::IngestError;
+use sha2::{Digest, Sha256};
+use std::fs::File;
+use std::io::{BufReader, Read};
+use std::path::Path;
+
+const ALLOWED_MIMES: &[&str] = &["application/pdf", "image/png", "image/jpeg", "image/webp"];
+
+#[derive(Debug, Clone)]
+pub struct InspectionLimits {
+    pub max_bytes: u64,
+    pub max_pages: u32,
+    pub max_pixels: u64,
+    pub max_text_bytes: usize,
+}
+
+impl Default for InspectionLimits {
+    fn default() -> Self {
+        Self {
+            max_bytes: 25 * 1024 * 1024,
+            max_pages: 100,
+            max_pixels: 50_000_000,
+            max_text_bytes: 512 * 1024,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct InspectionResult {
+    pub sha256: String,
+    pub mime: String,
+    pub extracted_text: String,
+    pub text_truncated: bool,
+    pub requires_ocr: bool,
+    pub page_count: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+}
+
+pub fn inspect_file(path: &Path, limits: &InspectionLimits) -> Result<InspectionResult, IngestError> {
+    let metadata = std::fs::metadata(path)?;
+    let size = metadata.len();
+
+    if size == 0 || size > limits.max_bytes {
+        return Err(IngestError::SizeViolation {
+            size,
+            limit: limits.max_bytes,
+        });
+    }
+
+    let file = File::open(path)?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
+    let mut hasher = Sha256::new();
+    let mut header_buf = [0u8; 8192];
+
+    let first_read = reader.read(&mut header_buf)?;
+    let detected_mime = infer::get(&header_buf[..first_read])
+        .map(|k| k.mime_type().to_string())
+        .ok_or_else(|| IngestError::UnsupportedMime("sconosciuto".into()))?;
+
+    if !ALLOWED_MIMES.contains(&detected_mime.as_str()) {
+        return Err(IngestError::UnsupportedMime(detected_mime));
+    }
+
+    hasher.update(&header_buf[..first_read]);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        let n = reader.read(&mut chunk)?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&chunk[..n]);
+    }
+    let sha256 = hex::encode(hasher.finalize());
+
+    if detected_mime == "application/pdf" {
+        let (page_count, extracted_text, text_truncated, requires_ocr) =
+            inspect_pdf_safe(path, limits.max_pages, limits.max_text_bytes)?;
+
+        return Ok(InspectionResult {
+            sha256,
+            mime: detected_mime,
+            extracted_text,
+            text_truncated,
+            requires_ocr,
+            page_count,
+            image_width: 0,
+            image_height: 0,
+        });
+    }
+
+    let dims = imagesize::size(path)
+        .map_err(|e| IngestError::UnsupportedMime(format!("header immagine non valido: {e}")))?;
+
+    let width = u32::try_from(dims.width).unwrap_or(u32::MAX);
+    let height = u32::try_from(dims.height).unwrap_or(u32::MAX);
+    let pixels = (width as u64).saturating_mul(height as u64);
+
+    if pixels == 0 || pixels > limits.max_pixels {
+        return Err(IngestError::ImageTooLarge {
+            width,
+            height,
+            pixels,
+            limit: limits.max_pixels,
+        });
+    }
+
+    Ok(InspectionResult {
+        sha256,
+        mime: detected_mime,
+        extracted_text: String::new(),
+        text_truncated: false,
+        requires_ocr: true,
+        page_count: 1,
+        image_width: width,
+        image_height: height,
+    })
+}
+
+fn inspect_pdf_safe(
+    path: &Path,
+    max_pages: u32,
+    max_text_bytes: usize,
+) -> Result<(u32, String, bool, bool), IngestError> {
+    let doc = lopdf::Document::load(path).map_err(|e| IngestError::PdfCorrupted(e.to_string()))?;
+
+    if doc.is_encrypted() {
+        return Err(IngestError::PdfEncrypted);
+    }
+
+    let pages = doc.get_pages();
+    let page_count = u32::try_from(pages.len()).unwrap_or(u32::MAX);
+    if page_count == 0 {
+        return Err(IngestError::PdfCorrupted("PDF privo di pagine".into()));
+    }
+    if page_count > max_pages {
+        return Err(IngestError::TooManyPages {
+            pages: page_count,
+            limit: max_pages,
+        });
+    }
+
+    let path_owned = path.to_path_buf();
+    let extracted_res = std::panic::catch_unwind(move || pdf_extract::extract_text(&path_owned));
+
+    let raw_text = match extracted_res {
+        Ok(Ok(text)) => text,
+        Ok(Err(err)) => return Err(IngestError::PdfCorrupted(err.to_string())),
+        Err(_) => {
+            return Err(IngestError::PdfCorrupted(
+                "panic interno durante estrazione testo PDF".into(),
+            ))
+        }
+    };
+
+    let cleaned = raw_text.trim();
+    let needs_ocr = cleaned.len() < 30;
+    let (truncated_text, was_truncated) = truncate_utf8(cleaned, max_text_bytes);
+
+    Ok((page_count, truncated_text, was_truncated, needs_ocr))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
+    if s.len() <= max_bytes {
+        return (s.to_string(), false);
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    (s[..end].to_string(), true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::security::resolve_staged_file;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    fn write_temp_file(dir: &Path, name: &str, data: &[u8]) -> std::path::PathBuf {
+        let p = dir.join(name);
+        let mut f = File::create(&p).unwrap();
+        f.write_all(data).unwrap();
+        p
+    }
+
+    fn minimal_png(width: u32, height: u32) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        buf.extend_from_slice(&13u32.to_be_bytes());
+        buf.extend_from_slice(b"IHDR");
+        buf.extend_from_slice(&width.to_be_bytes());
+        buf.extend_from_slice(&height.to_be_bytes());
+        buf.extend_from_slice(&[8, 2, 0, 0, 0]);
+        buf.extend_from_slice(&[0u8; 4]); // dummy CRC (imagesize reads IHDR dims)
+        buf
+    }
+
+    #[test]
+    fn rejects_empty_and_oversized_files() {
+        let dir = TempDir::new().unwrap();
+        let empty = write_temp_file(dir.path(), "empty.png", b"");
+        let err = inspect_file(&empty, &InspectionLimits::default()).unwrap_err();
+        assert!(matches!(err, IngestError::SizeViolation { size: 0, .. }));
+
+        let big = write_temp_file(dir.path(), "big.png", &[1u8; 200]);
+        let limits = InspectionLimits {
+            max_bytes: 100,
+            ..Default::default()
+        };
+        let err = inspect_file(&big, &limits).unwrap_err();
+        assert!(matches!(err, IngestError::SizeViolation { .. }));
+    }
+
+    #[test]
+    fn accepts_valid_png_and_blocks_decompression_bomb() {
+        let dir = TempDir::new().unwrap();
+        let ok_png = write_temp_file(dir.path(), "ok.png", &minimal_png(800, 600));
+        let res = inspect_file(&ok_png, &InspectionLimits::default()).unwrap();
+        assert_eq!(res.mime, "image/png");
+        assert_eq!(res.image_width, 800);
+        assert_eq!(res.image_height, 600);
+        assert!(res.requires_ocr);
+
+        let bomb_png = write_temp_file(dir.path(), "bomb.png", &minimal_png(30_000, 30_000));
+        let err = inspect_file(&bomb_png, &InspectionLimits::default()).unwrap_err();
+        assert!(matches!(err, IngestError::ImageTooLarge { .. }));
+    }
+
+    #[test]
+    fn rejects_zip_disguised_as_pdf() {
+        let dir = TempDir::new().unwrap();
+        // PK\x03\x04 ZIP header renamed to .pdf
+        let fake_pdf = write_temp_file(dir.path(), "evil.pdf", b"PK\x03\x04\x14\x00\x00\x00");
+        let err = inspect_file(&fake_pdf, &InspectionLimits::default()).unwrap_err();
+        assert!(matches!(err, IngestError::UnsupportedMime(m) if m == "application/zip"));
+    }
+
+    #[test]
+    fn handles_corrupted_and_truncated_pdf_without_panic() {
+        let dir = TempDir::new().unwrap();
+        let garbage_pdf = write_temp_file(
+            dir.path(),
+            "garbage.pdf",
+            b"%PDF-1.7\n\xff\xfe\xfd\x00random_corrupt_bytes_without_xref",
+        );
+        let err = inspect_file(&garbage_pdf, &InspectionLimits::default()).unwrap_err();
+        assert!(matches!(err, IngestError::PdfCorrupted(_)));
+
+        let truncated_pdf = write_temp_file(dir.path(), "trunc.pdf", b"%PDF-1.4\n1 0 obj\n<<");
+        let err2 = inspect_file(&truncated_pdf, &InspectionLimits::default()).unwrap_err();
+        assert!(matches!(err2, IngestError::PdfCorrupted(_)));
+    }
+
+    #[test]
+    fn detects_encrypted_pdf() {
+        use lopdf::dictionary;
+
+        let dir = TempDir::new().unwrap();
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        let encrypt_id = doc.add_object(dictionary! {
+            "Filter" => "Standard",
+            "V" => 1,
+            "R" => 2,
+            "O" => lopdf::Object::string_literal(vec![0u8; 32]),
+            "U" => lopdf::Object::string_literal(vec![0u8; 32]),
+            "P" => -4,
+        });
+        doc.trailer.set("Root", catalog_id);
+        doc.trailer.set("Encrypt", encrypt_id);
+
+        let pdf_path = dir.path().join("encrypted.pdf");
+        doc.save(&pdf_path).unwrap();
+
+        let err = inspect_file(&pdf_path, &InspectionLimits::default()).unwrap_err();
+        assert!(matches!(err, IngestError::PdfEncrypted));
+    }
+
+    #[test]
+    fn blocks_path_outside_staging_and_symlink_traversal() {
+        let staging = TempDir::new().unwrap();
+        let outside = TempDir::new().unwrap();
+        let secret = write_temp_file(outside.path(), "secret.png", &minimal_png(10, 10));
+
+        let canonical_staging = std::fs::canonicalize(staging.path()).unwrap();
+        let uri_outside = format!("file://{}", secret.display());
+        let err = resolve_staged_file(&uri_outside, &canonical_staging).unwrap_err();
+        assert!(matches!(err, IngestError::PathOutsideStaging));
+
+        #[cfg(unix)]
+        {
+            let link_path = staging.path().join("job-evil.bin");
+            std::os::unix::fs::symlink(&secret, &link_path).unwrap();
+            let uri_link = format!("file://{}", link_path.display());
+            let err2 = resolve_staged_file(&uri_link, &canonical_staging).unwrap_err();
+            assert!(matches!(err2, IngestError::PathOutsideStaging));
+        }
+    }
+}
