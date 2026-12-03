@@ -59,3 +59,32 @@ pub fn make_auth_interceptor(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+    use tempfile::TempDir;
+
+    #[test]
+    fn resolve_staged_file_accepts_valid_uri_and_rejects_non_file_schemes() {
+        let dir = TempDir::new().unwrap();
+        let canonical = std::fs::canonicalize(dir.path()).unwrap();
+        let target = dir.path().join("job-1.bin");
+        let mut f = std::fs::File::create(&target).unwrap();
+        f.write_all(b"hello").unwrap();
+
+        let file_uri = Url::from_file_path(&target).unwrap().to_string();
+        let resolved = resolve_staged_file(&file_uri, &canonical).unwrap();
+        assert_eq!(resolved, std::fs::canonicalize(&target).unwrap());
+
+        assert!(resolve_staged_file("", &canonical).is_err());
+        assert!(resolve_staged_file("https://example.com/a.pdf", &canonical).is_err());
+
+        // Directory inside staging must be rejected (non-regular file)
+        let sub = dir.path().join("subdir");
+        std::fs::create_dir(&sub).unwrap();
+        let sub_uri = Url::from_file_path(&sub).unwrap().to_string();
+        assert!(resolve_staged_file(&sub_uri, &canonical).is_err());
+    }
+}

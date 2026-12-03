@@ -1,10 +1,8 @@
 from __future__ import annotations
 
-import argparse
-from pydantic import BaseModel, Field
-
 from blocks.sdk.base import BaseExtractionBlock, BlockContext, BlockOutput
 from blocks.sdk.server import serve_block
+from pydantic import BaseModel, Field
 
 
 class CustomOutputSchema(BaseModel):

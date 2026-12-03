@@ -205,6 +205,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let cfg = IngestConfig::from_args_and_env()?;
 
+    if let Some(target_path) = cfg.inspect_once {
+        let uri = target_path.to_string_lossy().to_string();
+        let outcome = resolve_staged_file(&uri, &cfg.staging_dir)
+            .and_then(|safe| processor::inspect_file(&safe, &InspectionLimits::default()));
+        match outcome {
+            Ok(res) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": true,
+                        "mime": res.mime,
+                        "sha256": res.sha256,
+                        "page_count": res.page_count,
+                    })
+                );
+                return Ok(());
+            }
+            Err(err) => {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "ok": false,
+                        "code": err.code(),
+                        "message": err.to_string(),
+                    })
+                );
+                std::process::exit(2);
+            }
+        }
+    }
+
     let (mut health_reporter, health_service) = tonic_health::server::health_reporter();
     health_reporter
         .set_serving::<IngestServiceServer<IngestServer>>()

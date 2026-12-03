@@ -4,6 +4,7 @@ version = "0.1.0"
 edition = "2021"
 
 [dependencies]
+flate2 = "1.0"
 hex = "0.4"
 imagesize = "0.13"
 infer = "0.16"

@@ -9,20 +9,25 @@ import sys
 import threading
 from concurrent import futures
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import grpc
 from grpc_health.v1 import health, health_pb2, health_pb2_grpc
+from puzzle.v1 import pipeline_pb2 as pb
+from puzzle.v1 import pipeline_pb2_grpc as pb_grpc
 from pydantic import ValidationError
 
 from blocks.sdk.base import BaseExtractionBlock, BlockContext, BlockError, resolve_file_uri
-from puzzle.v1 import pipeline_pb2 as pb
-from puzzle.v1 import pipeline_pb2_grpc as pb_grpc
 
 logger = logging.getLogger("puzzle.sdk")
 
+if TYPE_CHECKING:
+    _BaseServerInterceptor = grpc.ServerInterceptor[Any, Any]
+else:
+    _BaseServerInterceptor = grpc.ServerInterceptor
 
-class InternalTokenInterceptor(grpc.ServerInterceptor):
+
+class InternalTokenInterceptor(_BaseServerInterceptor):
     def __init__(self, expected_token: str | None) -> None:
         self._expected = expected_token
 
@@ -219,7 +224,9 @@ def serve_block(
     staging_dir = Path(staging_env) if staging_env else None
 
     internal_token = os.environ.get("DOC_PUZZLE_INTERNAL_TOKEN", "").strip() or None
-    interceptors = [InternalTokenInterceptor(internal_token)] if internal_token else []
+    interceptors: list[grpc.ServerInterceptor[Any, Any]] = (
+        [InternalTokenInterceptor(internal_token)] if internal_token else []
+    )
 
     server = grpc.server(
         futures.ThreadPoolExecutor(max_workers=effective_workers),
@@ -230,7 +237,7 @@ def serve_block(
             ("grpc.max_send_message_length", 8 * 1024 * 1024),
         ],
     )
-    pb_grpc.add_ExtractionBlockServiceServicer_to_server(BlockServicer(block, staging_dir=staging_dir), server)
+    pb_grpc.add_ExtractionBlockServiceServicer_to_server(BlockServicer(block, staging_dir=staging_dir), server)  # type: ignore[no-untyped-call]
 
     health_servicer = health.HealthServicer(
         experimental_non_blocking=True,

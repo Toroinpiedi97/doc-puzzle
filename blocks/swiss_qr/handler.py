@@ -5,7 +5,7 @@ import math
 import re
 import threading
 from decimal import Decimal, InvalidOperation
-from typing import Literal, Optional
+from typing import Literal
 
 import cv2
 import numpy as np
@@ -104,7 +104,7 @@ class SwicoS1BillingInfo(BaseModel):
     raw: str = ""
 
 
-def parse_swico_s1(raw_billing: str) -> tuple[Optional[SwicoS1BillingInfo], bool]:
+def parse_swico_s1(raw_billing: str) -> tuple[SwicoS1BillingInfo | None, bool]:
     """Best-effort Swico S1 parser supporting tags 10,11,20,30,31,32,33,40 and \\/ / \\\\ escapes."""
     text = raw_billing.strip()
     if not text.startswith("//S1/"):
@@ -174,8 +174,8 @@ class SwissQRBillSchema(BaseModel):
     iban: str
     is_qr_iban: bool
     creditor: PartyAddress
-    debtor: Optional[PartyAddress] = None
-    amount: Optional[Decimal] = Field(
+    debtor: PartyAddress | None = None
+    amount: Decimal | None = Field(
         default=None, ge=Decimal("0.00"), max_digits=12, decimal_places=2
     )
     currency: Literal["CHF", "EUR"]
@@ -183,13 +183,13 @@ class SwissQRBillSchema(BaseModel):
     reference: str = ""
     unstructured_message: str = ""
     billing_info: str = ""
-    swico_s1: Optional[SwicoS1BillingInfo] = None
+    swico_s1: SwicoS1BillingInfo | None = None
     alternative_schemes: list[str] = Field(default_factory=list)
     compliance_warnings: list[str] = Field(default_factory=list)
     decode_stage: str = ""
 
     @model_validator(mode="after")
-    def verify_swiss_standards(self) -> "SwissQRBillSchema":
+    def verify_swiss_standards(self) -> SwissQRBillSchema:
         if not validate_iban_mod97(self.iban):
             raise ValueError("Checksum IBAN Mod-97 non valido")
 
@@ -225,7 +225,7 @@ def _check_party_compliance(role: str, addr: PartyAddress, warnings: list[str]) 
             warnings.append(f"{role}_STRUCTURED_ADDRESS_INCOMPLETE")
 
 
-def _extract_spc_from_barcodes(barcodes: list[zxingcpp.Barcode]) -> Optional[str]:
+def _extract_spc_from_barcodes(barcodes: list[zxingcpp.Barcode]) -> str | None:
     for barcode in barcodes:
         if barcode.text:
             normalized = barcode.text.replace("\r\n", "\n")
@@ -280,7 +280,7 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
         # Confidence is deterministic (1.0) once ECC + IBAN/QRR/SCOR checksums pass.
         return BlockOutput(data=bill, confidence=1.0)
 
-    def _find_qr_payload(self, ctx: BlockContext) -> tuple[Optional[str], str]:
+    def _find_qr_payload(self, ctx: BlockContext) -> tuple[str | None, str]:
         if ctx.mime == "application/pdf":
             return self._process_pdf(ctx)
 
@@ -297,7 +297,7 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
                 return raw, stage
         return None, ""
 
-    def _process_pdf(self, ctx: BlockContext) -> tuple[Optional[str], str]:
+    def _process_pdf(self, ctx: BlockContext) -> tuple[str | None, str]:
         rendered_pages: list[tuple[int, np.ndarray]] = []
 
         with _PDFIUM_LOCK:
@@ -359,9 +359,14 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
                         return None, ""
                     hi_img = self._render_pdf_page_gray(pdf, idx, scale=_HIGH_DPI_SCALE)
                     h = hi_img.shape[0]
-                    for label, view in (("pdf_high_dpi_bottom", hi_img[int(h * 0.45) :, :]), ("pdf_high_dpi_full", hi_img)):
+                    for label, view in (
+                        ("pdf_high_dpi_bottom", hi_img[int(h * 0.45) :, :]),
+                        ("pdf_high_dpi_full", hi_img),
+                    ):
                         found = _extract_spc_from_barcodes(
-                            zxingcpp.read_barcodes(view, formats=zxingcpp.BarcodeFormat.QRCode)
+                            zxingcpp.read_barcodes(
+                                view, formats=zxingcpp.BarcodeFormats(zxingcpp.BarcodeFormat.QRCode)
+                            )
                         )
                         if found:
                             return found, label
@@ -406,32 +411,30 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
 
             bitmap = page.render(scale=scale, grayscale=True)
             try:
-                arr = bitmap.to_numpy()
+                arr = np.asarray(bitmap.to_numpy(), dtype=np.uint8)
                 return arr.copy()
             finally:
                 bitmap.close()
         finally:
             page.close()
 
-    def _decode_fast(self, gray: np.ndarray) -> tuple[Optional[str], str]:
+    def _decode_fast(self, gray: np.ndarray) -> tuple[str | None, str]:
+        qr_fmt = zxingcpp.BarcodeFormats(zxingcpp.BarcodeFormat.QRCode)
         # Full image first (avoids cutting cropped Zahlteil where QR sits in the upper half).
-        found = _extract_spc_from_barcodes(
-            zxingcpp.read_barcodes(gray, formats=zxingcpp.BarcodeFormat.QRCode)
-        )
+        found = _extract_spc_from_barcodes(zxingcpp.read_barcodes(gray, formats=qr_fmt))
         if found:
             return found, "zxing_full"
 
         h = gray.shape[0]
         if h > 100:
             bottom_half = gray[int(h * 0.45) :, :]
-            found = _extract_spc_from_barcodes(
-                zxingcpp.read_barcodes(bottom_half, formats=zxingcpp.BarcodeFormat.QRCode)
-            )
+            found = _extract_spc_from_barcodes(zxingcpp.read_barcodes(bottom_half, formats=qr_fmt))
             if found:
                 return found, "zxing_crop_bottom"
         return None, ""
 
-    def _decode_fallback_image(self, gray: np.ndarray) -> tuple[Optional[str], str]:
+    def _decode_fallback_image(self, gray: np.ndarray) -> tuple[str | None, str]:
+        qr_fmt = zxingcpp.BarcodeFormats(zxingcpp.BarcodeFormat.QRCode)
         h, w = gray.shape[:2]
         candidates: list[tuple[str, np.ndarray]] = [("full", gray)]
         if h > 100:
@@ -439,23 +442,28 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
 
         # Native zxing-cpp binarizers & denoiser before OpenCV fallback.
         for suffix, img in candidates:
-            for label, kwargs in (
-                ("zxing_global_hist", {"binarizer": zxingcpp.Binarizer.GlobalHistogram}),
-                ("zxing_fixed_thresh", {"binarizer": zxingcpp.Binarizer.FixedThreshold}),
-                ("zxing_denoise", {"try_denoise": True}),
-            ):
-                found = _extract_spc_from_barcodes(
-                    zxingcpp.read_barcodes(img, formats=zxingcpp.BarcodeFormat.QRCode, **kwargs)
-                )
-                if found:
-                    return found, f"{label}_{suffix}"
+            found = _extract_spc_from_barcodes(
+                zxingcpp.read_barcodes(img, formats=qr_fmt, binarizer=zxingcpp.Binarizer.GlobalHistogram)
+            )
+            if found:
+                return found, f"zxing_global_hist_{suffix}"
+
+            found = _extract_spc_from_barcodes(
+                zxingcpp.read_barcodes(img, formats=qr_fmt, binarizer=zxingcpp.Binarizer.FixedThreshold)
+            )
+            if found:
+                return found, f"zxing_fixed_thresh_{suffix}"
+
+            found = _extract_spc_from_barcodes(
+                zxingcpp.read_barcodes(img, formats=qr_fmt, try_denoise=True)
+            )
+            if found:
+                return found, f"zxing_denoise_{suffix}"
 
         # Upscale 2x for small low-res images where modules are < 2px wide.
         if max(h, w) < 1800:
             up = cv2.resize(gray, None, fx=2.0, fy=2.0, interpolation=cv2.INTER_CUBIC)
-            found = _extract_spc_from_barcodes(
-                zxingcpp.read_barcodes(up, formats=zxingcpp.BarcodeFormat.QRCode)
-            )
+            found = _extract_spc_from_barcodes(zxingcpp.read_barcodes(up, formats=qr_fmt))
             if found:
                 return found, "zxing_upscale_2x"
 
@@ -486,7 +494,7 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
 
         warnings: list[str] = []
 
-        def parse_party(offset: int, role: str) -> Optional[PartyAddress]:
+        def parse_party(offset: int, role: str) -> PartyAddress | None:
             addr_type = lines[offset].strip()
             if not addr_type:
                 return None
@@ -510,7 +518,7 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
         debtor = parse_party(20, "DEBTOR")
 
         amount_raw = lines[18].strip()
-        amount: Optional[Decimal] = None
+        amount: Decimal | None = None
         if amount_raw:
             if not re.fullmatch(r"\d+(?:\.\d{1,2})?", amount_raw):
                 raise InvalidInputBlockError("Formato importo non valido nel QR", code="QR_INVALID_AMOUNT")
@@ -526,7 +534,7 @@ class SwissQRBlock(BaseExtractionBlock[SwissQRBillSchema]):
         if len(unstructured_msg) + len(billing_info) > 140:
             warnings.append("ADDITIONAL_INFO_TOO_LONG")
 
-        swico_s1: Optional[SwicoS1BillingInfo] = None
+        swico_s1: SwicoS1BillingInfo | None = None
         if billing_info.startswith("//S1/"):
             swico_s1, swico_warn = parse_swico_s1(billing_info)
             if swico_warn:

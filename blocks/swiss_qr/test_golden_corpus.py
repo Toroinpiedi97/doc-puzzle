@@ -3,9 +3,9 @@ from __future__ import annotations
 from decimal import Decimal
 from pathlib import Path
 
-from PIL import Image, ImageDraw
 import pytest
 import qrcode
+from PIL import Image, ImageDraw
 
 from blocks.sdk.base import BlockContext, InvalidInputBlockError
 from blocks.swiss_qr.handler import SwissQRBlock

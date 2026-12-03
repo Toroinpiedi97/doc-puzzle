@@ -6,19 +6,22 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
 jobs:
   drift-checks:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: bufbuild/buf-setup-action@v1
-      - uses: astral-sh/setup-uv@v5
-      - name: Check Protobuf lint & stub drift
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: bufbuild/buf-setup-action@a47c93e0b1648d5651a065437926377d060baa99 # v1
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Check Protobuf lint & stub/.pyi drift
         run: uv run python scripts/gen_proto.py --check
       - name: Check JSON Schema & TypeScript drift
         run: |
           cd blocks && uv sync --frozen
-          cd .. && blocks/.venv/bin/python scripts/export_schemas.py --check
+          cd .. && uv run --project blocks python scripts/export_schemas.py --check
 
   rust-ingest:
     strategy:
@@ -26,15 +29,19 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
         with:
           components: clippy
-      - name: Test & Clippy
+      - name: Test, Clippy & Release Build
         working-directory: services/rust-ingest
         run: |
           cargo test -- --nocapture
           cargo clippy -- -D warnings
+          cargo build --release
+      - name: Subprocess Adversarial Check (RLIMIT_AS + Zip-Bomb Guard)
+        if: runner.os == 'Linux'
+        run: python3 scripts/test_rust_adversarial.py
 
   python-blocks:
     strategy:
@@ -42,13 +49,18 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
-      - name: Pytest
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Ruff, Mypy Strict, Deterministic Pytest & Decode Eval
         working-directory: blocks
+        env:
+          HYPOTHESIS_PROFILE: ci
         run: |
           uv sync --frozen
+          uv run ruff check .
+          uv run mypy sdk swiss_qr _template
           uv run pytest -v
+          uv run python ../scripts/eval_swiss_qr.py --min-rate 100
 
   go-orchestrator:
     strategy:
@@ -56,14 +68,15 @@ jobs:
         os: [ubuntu-latest, macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
         with:
           go-version: "1.24"
-      - name: Go Test (-race on Unix)
+      - name: Go Vet & Test (-race on Unix, RSS check on all OS)
         working-directory: services/go-orchestrator
         shell: bash
         run: |
+          go vet ./...
           if [ "${{ runner.os }}" = "Windows" ]; then
             go test -v ./...
           else
@@ -73,11 +86,11 @@ jobs:
   ts-client:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: pnpm/action-setup@b906affcce14559ad1aafd4ab0e942779e9f58b1 # v4
         with:
           version: 12
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: "22"
       - name: Typecheck, Test & Build
@@ -88,13 +101,73 @@ jobs:
           pnpm test
           pnpm build
 
+  e2e-integration:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # stable
+      - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5
+        with:
+          go-version: "1.24"
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Build Rust & Go Binaries + Python Venv
+        shell: bash
+        run: |
+          (cd services/rust-ingest && cargo build --release)
+          mkdir -p services/go-orchestrator/bin
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            (cd services/go-orchestrator && go build -o bin/doc-puzzle.exe ./cmd/doc-puzzle)
+          else
+            (cd services/go-orchestrator && go build -o bin/doc-puzzle ./cmd/doc-puzzle)
+          fi
+          (cd blocks && uv sync --frozen)
+      - name: Run Full Cross-OS E2E + Fault-Injection Smoke Suite
+        shell: bash
+        run: |
+          if [ "${{ runner.os }}" = "Windows" ]; then
+            blocks/.venv/Scripts/python.exe scripts/smoke_e2e.py
+          else
+            blocks/.venv/bin/python scripts/smoke_e2e.py
+          fi
+
   docker-compose-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - name: Build & Healthcheck Docker Compose
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: astral-sh/setup-uv@d4b2f3b6ecc6e67c4457f6d3e41ec42d3d0fcb86 # v5
+      - name: Build, Healthcheck & Real Extract against Docker Compose
         run: |
+          cd blocks && uv sync --frozen && cd ..
           docker compose build
-          docker compose up -d --wait
+          DOC_PUZZLE_TOKEN=ci-docker-token docker compose up -d --wait
           curl -fsS http://127.0.0.1:8080/v1/health/live
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" http://127.0.0.1:8080/v1/blocks)
+          test "$STATUS" = "401"
+          blocks/.venv/bin/python - <<'PY'
+          import io, json, urllib.request, qrcode
+          spc = "SPC\n0200\n1\nCH4431999123000889012\nS\nRobert Schneider AG\nRue du Lac\n1268\n2501\nBiel\nCH\n\n\n\n\n\n\n\n1949.75\nCHF\nS\nPia\nStrasse\n1\n9400\nRorschach\nCH\nQRR\n210000000003139471430009017\nDocker\nEPD"
+          buf = io.BytesIO()
+          qrcode.make(spc).save(buf, format="PNG")
+          b = "----DockerSmokeBoundary"
+          body = (
+              f"--{b}\r\nContent-Disposition: form-data; name=\"block_name\"\r\n\r\nswiss_qr_v1\r\n"
+              f"--{b}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"qr.png\"\r\nContent-Type: image/png\r\n\r\n".encode()
+              + buf.getvalue()
+              + f"\r\n--{b}--\r\n".encode()
+          )
+          req = urllib.request.Request(
+              "http://127.0.0.1:8080/v1/extract",
+              data=body,
+              method="POST",
+              headers={"Authorization": "Bearer ci-docker-token", "Content-Type": f"multipart/form-data; boundary={b}"},
+          )
+          with urllib.request.urlopen(req, timeout=20) as resp:
+              assert resp.status == 200
+              res = json.loads(resp.read())
+              assert res["payload"]["iban"] == "CH4431999123000889012", res
+          print("Docker real /v1/extract OK")
+          PY
           docker compose down -v

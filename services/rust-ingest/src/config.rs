@@ -6,6 +6,7 @@ pub struct IngestConfig {
     pub uds_path: Option<PathBuf>,
     pub staging_dir: PathBuf,
     pub internal_token: Option<String>,
+    pub inspect_once: Option<PathBuf>,
 }
 
 impl IngestConfig {
@@ -13,6 +14,7 @@ impl IngestConfig {
         let mut port: u16 = 0;
         let mut uds_path: Option<PathBuf> = None;
         let mut staging_dir: Option<PathBuf> = None;
+        let mut inspect_once: Option<PathBuf> = None;
 
         let mut args = std::env::args().skip(1);
         while let Some(arg) = args.next() {
@@ -38,6 +40,12 @@ impl IngestConfig {
                         .next()
                         .ok_or_else(|| "Manca valore per --staging-dir".to_string())?;
                     staging_dir = Some(PathBuf::from(val));
+                }
+                "--inspect-once" => {
+                    let val = args
+                        .next()
+                        .ok_or_else(|| "Manca valore per --inspect-once".to_string())?;
+                    inspect_once = Some(PathBuf::from(val));
                 }
                 other => {
                     return Err(format!("Argomento sconosciuto: {other}"));
@@ -78,6 +86,7 @@ impl IngestConfig {
             uds_path,
             staging_dir: canonical_staging,
             internal_token,
+            inspect_once,
         })
     }
 }

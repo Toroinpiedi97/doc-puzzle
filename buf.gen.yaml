@@ -8,5 +8,7 @@ plugins:
     opt: paths=source_relative
   - remote: buf.build/protocolbuffers/python:v29.1
     out: blocks/gen
+  - remote: buf.build/protocolbuffers/pyi:v29.1
+    out: blocks/gen
   - remote: buf.build/grpc/python:v1.68.1
     out: blocks/gen

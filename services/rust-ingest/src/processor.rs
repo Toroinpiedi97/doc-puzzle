@@ -166,6 +166,8 @@ fn inspect_pdf_safe(
         });
     }
 
+    guard_pdf_decompression(&doc)?;
+
     if skip_text_extraction {
         return Ok((page_count, String::new(), false, true));
     }
@@ -188,6 +190,65 @@ fn inspect_pdf_safe(
     let (truncated_text, was_truncated) = truncate_utf8(cleaned, max_text_bytes);
 
     Ok((page_count, truncated_text, was_truncated, needs_ocr))
+}
+
+const MAX_PDF_OBJECTS: usize = 50_000;
+const MAX_STREAM_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+const MAX_TOTAL_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
+fn guard_pdf_decompression(doc: &lopdf::Document) -> Result<(), IngestError> {
+    use flate2::read::{DeflateDecoder, ZlibDecoder};
+    use std::io::copy;
+
+    if doc.objects.len() > MAX_PDF_OBJECTS {
+        return Err(IngestError::PdfCorrupted(format!(
+            "PDF supera il limite oggetti ({} > {})",
+            doc.objects.len(),
+            MAX_PDF_OBJECTS
+        )));
+    }
+
+    let mut total_decompressed: usize = 0;
+    let mut discard = std::io::sink();
+
+    for obj in doc.objects.values() {
+        let lopdf::Object::Stream(ref stream) = obj else {
+            continue;
+        };
+        let is_flate = match stream.dict.get(b"Filter") {
+            Ok(lopdf::Object::Name(name)) => name.as_slice() == b"FlateDecode",
+            Ok(lopdf::Object::Array(arr)) => arr
+                .iter()
+                .any(|item| matches!(item, lopdf::Object::Name(n) if n.as_slice() == b"FlateDecode")),
+            _ => false,
+        };
+        if !is_flate || stream.content.is_empty() {
+            continue;
+        }
+
+        let cap = (MAX_STREAM_DECOMPRESSED_BYTES as u64).saturating_add(1);
+        let mut zlib_dec = ZlibDecoder::new(stream.content.as_slice()).take(cap);
+        let stream_bytes = match copy(&mut zlib_dec, &mut discard) {
+            Ok(n) => n as usize,
+            Err(_) => {
+                let mut raw_dec = DeflateDecoder::new(stream.content.as_slice()).take(cap);
+                copy(&mut raw_dec, &mut discard).unwrap_or(0) as usize
+            }
+        };
+
+        if stream_bytes > MAX_STREAM_DECOMPRESSED_BYTES {
+            return Err(IngestError::PdfCorrupted(
+                "Stream FlateDecode PDF supera il limite massimo di decompressione".into(),
+            ));
+        }
+        total_decompressed = total_decompressed.saturating_add(stream_bytes);
+        if total_decompressed > MAX_TOTAL_DECOMPRESSED_BYTES {
+            return Err(IngestError::PdfCorrupted(
+                "Decompressione totale stream PDF supera il limite consentito".into(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> (String, bool) {
@@ -397,5 +458,55 @@ mod tests {
         };
         let err = inspect_file(&pdf_path, &strict_limits).unwrap_err();
         assert!(matches!(err, IngestError::TooManyPages { pages: 2, limit: 1 }));
+    }
+
+    #[test]
+    fn blocks_flate_zip_bomb_pdf() {
+        use flate2::write::ZlibEncoder;
+        use flate2::Compression;
+        use lopdf::dictionary;
+
+        let dir = TempDir::new().unwrap();
+        let mut doc = lopdf::Document::with_version("1.5");
+        let pages_id = doc.new_object_id();
+
+        // Compress 18 MiB of zeroes (> 16 MiB stream decompression cap) into ~18 KiB compressed stream
+        let mut enc = ZlibEncoder::new(Vec::new(), Compression::best());
+        let chunk = vec![b'0'; 1024 * 1024];
+        for _ in 0..18 {
+            enc.write_all(&chunk).unwrap();
+        }
+        let compressed = enc.finish().unwrap();
+
+        let stream_obj = lopdf::Stream::new(
+            dictionary! { "Filter" => "FlateDecode" },
+            compressed,
+        );
+        let stream_id = doc.add_object(stream_obj);
+        let page_id = doc.add_object(dictionary! {
+            "Type" => "Page",
+            "Parent" => pages_id,
+            "MediaBox" => vec![0.into(), 0.into(), 595.into(), 842.into()],
+            "Contents" => stream_id,
+        });
+        doc.objects.insert(
+            pages_id,
+            lopdf::Object::Dictionary(dictionary! {
+                "Type" => "Pages",
+                "Kids" => vec![page_id.into()],
+                "Count" => 1,
+            }),
+        );
+        let catalog_id = doc.add_object(dictionary! {
+            "Type" => "Catalog",
+            "Pages" => pages_id,
+        });
+        doc.trailer.set("Root", catalog_id);
+
+        let bomb_pdf = dir.path().join("zip_bomb.pdf");
+        doc.save(&bomb_pdf).unwrap();
+
+        let err = inspect_file(&bomb_pdf, &InspectionLimits::default()).unwrap_err();
+        assert!(matches!(err, IngestError::PdfCorrupted(_)));
     }
 }

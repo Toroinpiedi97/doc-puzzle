@@ -20,8 +20,42 @@ dev = [
     "pytest>=8.3.0",
     "qrcode>=8.0",
     "hypothesis>=6.120.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+    "grpc-stubs>=1.53.0",
+    "types-protobuf>=5.29.0",
+    "pip-audit>=2.7.0",
 ]
 
 [tool.pytest.ini_options]
 pythonpath = ["..", "gen"]
 
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+exclude = ["gen"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+mypy_path = ["..", "gen"]
+exclude = ["(^|/)gen/", "test_.*\\.py$"]
+
+[[tool.mypy.overrides]]
+module = [
+    "puzzle.*",
+    "gen.*",
+]
+ignore_errors = true
+
+[[tool.mypy.overrides]]
+module = [
+    "pypdfium2.*",
+    "cv2.*",
+    "grpc_health.*",
+]
+ignore_missing_imports = true
