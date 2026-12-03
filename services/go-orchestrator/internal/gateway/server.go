@@ -2,7 +2,9 @@ package gateway
 
 import (
 	"context"
+	"crypto/sha256"
 	_ "embed"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -26,6 +28,35 @@ import (
 
 //go:embed openapi_v1.yaml
 var embeddedOpenAPI []byte
+
+//go:embed dev_ui.html
+var embeddedDevUIHTML []byte
+
+var devUICSP = buildDevUICSP(string(embeddedDevUIHTML))
+
+func buildDevUICSP(html string) string {
+	hashTag := func(tag string) string {
+		openTag := "<" + tag + ">"
+		closeTag := "</" + tag + ">"
+		start := strings.Index(html, openTag)
+		if start < 0 {
+			return ""
+		}
+		start += len(openTag)
+		end := strings.Index(html[start:], closeTag)
+		if end < 0 {
+			return ""
+		}
+		sum := sha256.Sum256([]byte(html[start : start+end]))
+		return "'sha256-" + base64.StdEncoding.EncodeToString(sum[:]) + "'"
+	}
+	styleHash := hashTag("style")
+	scriptHash := hashTag("script")
+	return fmt.Sprintf(
+		"default-src 'none'; script-src %s; style-src %s; connect-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+		scriptHash, styleHash,
+	)
+}
 
 type Reloader interface {
 	ReloadBlocks(ctx context.Context) (supervisor.ReloadReport, error)
@@ -71,6 +102,9 @@ func NewServerWithReloader(
 	reloader Reloader,
 	logger *slog.Logger,
 ) *Server {
+	if guard != nil && cfg.DevUI {
+		guard.SetAllowDevUI(true)
+	}
 	return &Server{
 		cfg:      cfg,
 		reg:      reg,
@@ -91,6 +125,8 @@ func (s *Server) Close() {
 
 func (s *Server) Routes() http.Handler {
 	mux := http.NewServeMux()
+	mux.HandleFunc("GET /dev", s.handleDevUI)
+	mux.HandleFunc("GET /dev/", s.handleDevUI)
 	mux.HandleFunc("GET /v1/health/live", s.handleHealthLive)
 	mux.HandleFunc("GET /v1/health", s.handleHealth)
 	mux.HandleFunc("GET /v1/metrics", s.handleMetrics)
@@ -107,6 +143,20 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("GET /v1/jobs/{id}/stream", s.handleJobStreamSSE)
 	mux.HandleFunc("POST /v1/admin/reload", s.handleAdminReload)
 	return s.guard.Middleware(mux)
+}
+
+func (s *Server) handleDevUI(w http.ResponseWriter, _ *http.Request) {
+	if !s.cfg.DevUI {
+		writeJSONError(w, http.StatusNotFound, "DEV_UI_DISABLED", "Dev playground disabilitato (avviare con --dev-ui)", false)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Content-Security-Policy", devUICSP)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Referrer-Policy", "no-referrer")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(embeddedDevUIHTML)
 }
 
 func (s *Server) handleHealthLive(w http.ResponseWriter, _ *http.Request) {

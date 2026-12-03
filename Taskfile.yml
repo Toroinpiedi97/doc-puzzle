@@ -72,3 +72,40 @@ tasks:
     desc: Run cross-OS end-to-end smoke + fault-injection suite
     cmds:
       - uv run python scripts/smoke_e2e.py
+
+  lint:all:
+    desc: Run static analysis across Python, Rust, and Go
+    cmds:
+      - (cd blocks && uv run ruff check . && uv run mypy sdk swiss_qr _template)
+      - (cd services/rust-ingest && cargo clippy -- -D warnings)
+      - (cd services/go-orchestrator && go vet ./...)
+
+  eval:qr:
+    desc: Evaluate Swiss QR-Bill decode rate and latency
+    cmds:
+      - uv run --project blocks python scripts/eval_swiss_qr.py --min-rate 100
+
+  soak:
+    desc: Run 24/7 resiliency soak test (worker recycling + SIGKILL + RSS/FD checks)
+    cmds:
+      - uv run --project blocks python scripts/soak_test.py
+
+  bench:
+    desc: Run Doc-Puzzle engine benchmark (UDS vs TCP, cache, worker pools, batch SSE)
+    cmds:
+      - uv run --project blocks python scripts/bench_engine.py
+
+  block:list:
+    desc: List discovered Python extraction blocks
+    cmds:
+      - ./services/go-orchestrator/bin/doc-puzzle block list --blocks-dir ./blocks
+
+  block:new:
+    desc: Scaffold a new extraction block (use CLI args after --)
+    cmds:
+      - ./services/go-orchestrator/bin/doc-puzzle block new {{.CLI_ARGS}}
+
+  block:test:
+    desc: Run a single extraction block against a document (use -- <block_name> <file>)
+    cmds:
+      - ./services/go-orchestrator/bin/doc-puzzle block test {{.CLI_ARGS}}

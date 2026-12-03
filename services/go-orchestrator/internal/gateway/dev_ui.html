@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Doc-Puzzle Dev Playground</title>
+<style>
+  :root {
+    --bg: #0f1419;
+    --panel: #182028;
+    --border: #2a3644;
+    --fg: #e7eef5;
+    --muted: #8fa3b8;
+    --accent: #3b82f6;
+    --ok: #22c55e;
+    --warn: #eab308;
+    --err: #ef4444;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: ui-sans-serif, system-ui, -apple-system, sans-serif; background: var(--bg); color: var(--fg); }
+  header { padding: 16px 24px; border-bottom: 1px solid var(--border); display: flex; justify-content: space-between; align-items: center; }
+  header h1 { margin: 0; font-size: 18px; letter-spacing: 0.02em; }
+  main { max-width: 1120px; margin: 24px auto; padding: 0 20px; display: grid; grid-template-columns: 340px 1fr; gap: 20px; }
+  @media (max-width: 860px) { main { grid-template-columns: 1fr; } }
+  .card { background: var(--panel); border: 1px solid var(--border); border-radius: 10px; padding: 16px; }
+  h2 { margin: 0 0 12px; font-size: 14px; text-transform: uppercase; color: var(--muted); letter-spacing: 0.06em; }
+  label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 6px; }
+  input[type=password], select, button { width: 100%; padding: 9px 11px; border-radius: 7px; border: 1px solid var(--border); background: #10161d; color: var(--fg); font-size: 13px; }
+  button { background: var(--accent); border-color: var(--accent); font-weight: 600; cursor: pointer; margin-top: 8px; }
+  button:disabled { opacity: 0.5; cursor: not-allowed; }
+  .drop { margin-top: 12px; border: 2px dashed var(--border); border-radius: 8px; padding: 26px 14px; text-align: center; cursor: pointer; color: var(--muted); font-size: 13px; }
+  .drop.active { border-color: var(--accent); color: var(--fg); }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; }
+  .badge.ok { background: rgba(34, 197, 94, 0.16); color: var(--ok); }
+  .badge.sleep { background: rgba(234, 179, 8, 0.16); color: var(--warn); }
+  .badge.err { background: rgba(239, 68, 68, 0.16); color: var(--err); }
+  .block-item { padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px; }
+  .block-item:last-child { border-bottom: none; }
+  .meta { font-size: 12px; color: var(--muted); margin-top: 4px; }
+  pre { background: #0a0e13; border: 1px solid var(--border); border-radius: 8px; padding: 14px; overflow: auto; font-size: 12px; line-height: 1.45; margin: 10px 0 0; max-height: 540px; }
+  .row { display: flex; gap: 10px; align-items: center; justify-content: space-between; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Doc-Puzzle Dev Playground</h1>
+  <span class="meta">CSP Strict &middot; Text-Only DOM (textContent)</span>
+</header>
+<main>
+  <section class="card">
+    <h2>Connessione &amp; Blocchi</h2>
+    <label for="token">Bearer Token</label>
+    <input id="token" type="password" placeholder="Incolla token sidecar o daemon">
+    <button id="loadBtn" type="button">Connetti &amp; Carica Blocchi</button>
+    <div id="blocksList" style="margin-top:14px;"></div>
+  </section>
+
+  <section class="card">
+    <h2>Test Estrazione (Singolo o Batch SSE)</h2>
+    <div class="row">
+      <div style="flex:1;">
+        <label for="blockSelect">Blocco Target</label>
+        <select id="blockSelect"></select>
+      </div>
+    </div>
+    <div id="dropZone" class="drop">
+      Trascina qui uno o pi&ugrave; file (PDF/PNG/JPG) oppure clicca per selezionare
+      <input id="fileInput" type="file" multiple style="display:none">
+    </div>
+    <div id="statusLine" class="meta" style="margin-top:12px;">Pronto.</div>
+    <div id="timingLine" class="meta"></div>
+    <pre id="outputPre">{}</pre>
+  </section>
+</main>
+<script>
+(function () {
+  "use strict";
+  const tokenInput = document.getElementById("token");
+  const loadBtn = document.getElementById("loadBtn");
+  const blocksList = document.getElementById("blocksList");
+  const blockSelect = document.getElementById("blockSelect");
+  const dropZone = document.getElementById("dropZone");
+  const fileInput = document.getElementById("fileInput");
+  const statusLine = document.getElementById("statusLine");
+  const timingLine = document.getElementById("timingLine");
+  const outputPre = document.getElementById("outputPre");
+
+  const savedToken = sessionStorage.getItem("doc_puzzle_dev_token");
+  if (savedToken) tokenInput.value = savedToken;
+
+  function authHeaders() {
+    const tok = tokenInput.value.trim();
+    if (tok) sessionStorage.setItem("doc_puzzle_dev_token", tok);
+    return tok ? { Authorization: "Bearer " + tok } : {};
+  }
+
+  function clearNode(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+  }
+
+  function appendBlockRow(blk) {
+    const row = document.createElement("div");
+    row.className = "block-item";
+
+    const top = document.createElement("div");
+    top.className = "row";
+
+    const nameEl = document.createElement("strong");
+    nameEl.textContent = String(blk.name || "");
+
+    const badge = document.createElement("span");
+    const st = String(blk.state || (blk.healthy ? "RUNNING" : "DEGRADED"));
+    badge.className = "badge " + (st === "RUNNING" ? "ok" : st === "SLEEPING" ? "sleep" : "err");
+    badge.textContent = st;
+
+    top.appendChild(nameEl);
+    top.appendChild(badge);
+    row.appendChild(top);
+
+    const meta = document.createElement("div");
+    meta.className = "meta";
+    const mimes = Array.isArray(blk.supported_mimes) ? blk.supported_mimes.join(", ") : "";
+    meta.textContent = "v" + String(blk.version || "1.0.0") + " · " + mimes;
+    row.appendChild(meta);
+
+    blocksList.appendChild(row);
+  }
+
+  async function loadBlocks() {
+    statusLine.textContent = "Caricamento blocchi...";
+    try {
+      const res = await fetch("/v1/blocks", { headers: authHeaders() });
+      if (!res.ok) {
+        throw new Error("HTTP " + res.status + ": " + (await res.text()));
+      }
+      const data = await res.json();
+      const blocks = Array.isArray(data.blocks) ? data.blocks : [];
+      clearNode(blocksList);
+      clearNode(blockSelect);
+
+      for (const b of blocks) {
+        appendBlockRow(b);
+        const opt = document.createElement("option");
+        opt.value = String(b.name);
+        opt.textContent = String(b.name) + " (" + String(b.state || "RUNNING") + ")";
+        blockSelect.appendChild(opt);
+      }
+      statusLine.textContent = "Caricati " + blocks.length + " blocchi.";
+    } catch (err) {
+      statusLine.textContent = "Errore: " + String(err);
+    }
+  }
+
+  async function handleFiles(files) {
+    if (!files || files.length === 0) return;
+    const blockName = blockSelect.value;
+    if (!blockName) {
+      statusLine.textContent = "Seleziona prima un blocco caricando /v1/blocks.";
+      return;
+    }
+    timingLine.textContent = "";
+    outputPre.textContent = "";
+
+    if (files.length === 1) {
+      statusLine.textContent = "Estrazione sincrona (" + files[0].name + ")...";
+      const form = new FormData();
+      form.append("block_name", blockName);
+      form.append("file", files[0]);
+      try {
+        const res = await fetch("/v1/extract", {
+          method: "POST",
+          headers: authHeaders(),
+          body: form,
+        });
+        const reqId = res.headers.get("X-Request-Id") || "-";
+        const stHeader = res.headers.get("Server-Timing") || "-";
+        const bodyText = await res.text();
+        statusLine.textContent = "HTTP " + res.status + " · X-Request-Id: " + reqId;
+        timingLine.textContent = "Server-Timing: " + stHeader;
+        try {
+          outputPre.textContent = JSON.stringify(JSON.parse(bodyText), null, 2);
+        } catch {
+          outputPre.textContent = bodyText;
+        }
+      } catch (err) {
+        statusLine.textContent = "Errore rete: " + String(err);
+      }
+      return;
+    }
+
+    statusLine.textContent = "Batch SSE streaming su " + files.length + " file...";
+    const form = new FormData();
+    form.append("block_name", blockName);
+    for (const f of files) form.append("files", f);
+    try {
+      const res = await fetch("/v1/extract/batch", {
+        method: "POST",
+        headers: authHeaders(),
+        body: form,
+      });
+      const reqId = res.headers.get("X-Request-Id") || "-";
+      statusLine.textContent = "Batch HTTP " + res.status + " · X-Request-Id: " + reqId;
+      if (!res.ok || !res.body) {
+        outputPre.textContent = await res.text();
+        return;
+      }
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder();
+      let acc = "";
+      const collected = [];
+      while (true) {
+        const chunk = await reader.read();
+        if (chunk.done) break;
+        acc += decoder.decode(chunk.value, { stream: true });
+        const frames = acc.split("\n\n");
+        acc = frames.pop() || "";
+        for (const frame of frames) {
+          for (const line of frame.split("\n")) {
+            if (line.startsWith("data:")) {
+              try {
+                collected.push(JSON.parse(line.slice(5).trim()));
+              } catch {
+                collected.push(line);
+              }
+            }
+          }
+        }
+        outputPre.textContent = JSON.stringify(collected, null, 2);
+      }
+    } catch (err) {
+      statusLine.textContent = "Errore batch: " + String(err);
+    }
+  }
+
+  loadBtn.addEventListener("click", loadBlocks);
+  dropZone.addEventListener("click", () => fileInput.click());
+  fileInput.addEventListener("change", () => handleFiles(fileInput.files));
+  dropZone.addEventListener("dragover", (e) => {
+    e.preventDefault();
+    dropZone.classList.add("active");
+  });
+  dropZone.addEventListener("dragleave", () => dropZone.classList.remove("active"));
+  dropZone.addEventListener("drop", (e) => {
+    e.preventDefault();
+    dropZone.classList.remove("active");
+    if (e.dataTransfer) handleFiles(e.dataTransfer.files);
+  });
+})();
+</script>
+</body>
+</html>

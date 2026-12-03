@@ -322,6 +322,12 @@ func (m *Manager) StartAll(ctx context.Context, stagingDir string) error {
 		if cfg.Name == "" || cfg.Entrypoint == "" {
 			return fmt.Errorf("campi obbligatori (name, entrypoint) mancanti in %s", manifestPath)
 		}
+		if isReservedBlockName(cfg.Name) {
+			return fmt.Errorf("nome blocco riservato non consentito %q in %s", cfg.Name, manifestPath)
+		}
+		if len(m.cfg.OnlyBlocks) > 0 && !slicesContainsFold(m.cfg.OnlyBlocks, cfg.Name) {
+			continue
+		}
 		if prevDir, dup := seenNames[cfg.Name]; dup {
 			return fmt.Errorf("nome blocco duplicato %q in %s e %s", cfg.Name, prevDir, dirName)
 		}
@@ -1024,6 +1030,10 @@ func (m *Manager) ReloadBlocks(ctx context.Context) (ReloadReport, error) {
 			report.Errors[dirName] = "name/entrypoint mancanti"
 			continue
 		}
+		if isReservedBlockName(cfg.Name) {
+			report.Errors[dirName] = fmt.Sprintf("nome blocco riservato non consentito: %q", cfg.Name)
+			continue
+		}
 		if cfg.MaxConcurrency <= 0 {
 			cfg.MaxConcurrency = 1
 		}
@@ -1504,4 +1514,22 @@ func (m *Manager) resolvePythonCommand(blockDir, manifestBin, pyModule, udsPath 
 
 	baseArgs := []string{"run", "--project", m.cfg.BlocksDir, "--no-sync", "python", "-m", pyModule}
 	return "uv", append(baseArgs, transportArgs...)
+}
+
+func isReservedBlockName(name string) bool {
+	switch strings.ToLower(strings.TrimSpace(name)) {
+	case "auto", "all", "default":
+		return true
+	default:
+		return false
+	}
+}
+
+func slicesContainsFold(items []string, target string) bool {
+	for _, it := range items {
+		if strings.EqualFold(strings.TrimSpace(it), strings.TrimSpace(target)) {
+			return true
+		}
+	}
+	return false
 }

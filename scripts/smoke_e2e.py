@@ -192,6 +192,9 @@ def main() -> int:
             rel_rep = json.loads(rel_body)
             assert rel_rep.get("errors") is None, rel_rep
 
+            st, _ = http_req(f"{base_url}/dev", headers=auth_hdr)
+            assert st == 404, f"expected /dev disabled by default (404), got {st}"
+
             # 3. Security checks: 401 without Bearer, 403 disallowed Origin, 403 spoofed Host
             st, _ = http_req(f"{base_url}/v1/blocks")
             assert st == 401, f"Expected 401, got {st}"

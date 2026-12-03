@@ -31,6 +31,13 @@ type runtimeDescriptor struct {
 }
 
 func main() {
+	if len(os.Args) >= 2 && os.Args[1] == "block" {
+		if err := runBlockCLI(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "errore: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(); err != nil {
 		slog.Error("doc-puzzle terminato con errore", "err", err)
 		os.Exit(1)

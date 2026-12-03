@@ -656,3 +656,57 @@ func TestGatewayOwnerInFlightQuotaProtectsOtherToken(t *testing.T) {
 		t.Fatalf("expected 200 for tok-a1, got %d", codeA1)
 	}
 }
+
+func TestDevUIDisabledByDefaultAndHostCSPProtected(t *testing.T) {
+	stg, _ := staging.Init(t.TempDir())
+	reg := registry.New()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	// 1. Disabled by default -> 404 even with Bearer
+	cfgOff := config.Default()
+	cfgOff.AuthTokens = []string{"tok"}
+	srvOff := NewServer(cfgOff, reg, pipeline.NewRunner(cfgOff, reg, nil, stg.Dir(), logger), stg, auth.NewGuard(cfgOff.AuthTokens, cfgOff.AllowedHosts, nil), logger)
+	defer srvOff.Close()
+	rOff := httptest.NewRequest(http.MethodGet, "/dev", nil)
+	rOff.Host = "127.0.0.1"
+	rOff.Header.Set("Authorization", "Bearer tok")
+	recOff := httptest.NewRecorder()
+	srvOff.Routes().ServeHTTP(recOff, rOff)
+	if recOff.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when DevUI=false, got %d", recOff.Code)
+	}
+
+	// 2. Enabled with --dev-ui -> Host check enforced (403 on evil host), strict CSP + no innerHTML on valid host
+	cfgOn := config.Default()
+	cfgOn.DevUI = true
+	cfgOn.AuthTokens = []string{"tok"}
+	srvOn := NewServer(cfgOn, reg, pipeline.NewRunner(cfgOn, reg, nil, stg.Dir(), logger), stg, auth.NewGuard(cfgOn.AuthTokens, cfgOn.AllowedHosts, nil), logger)
+	defer srvOn.Close()
+	hOn := srvOn.Routes()
+
+	rEvilHost := httptest.NewRequest(http.MethodGet, "/dev", nil)
+	rEvilHost.Host = "evil.rebinding.test:8080"
+	recEvil := httptest.NewRecorder()
+	hOn.ServeHTTP(recEvil, rEvilHost)
+	if recEvil.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 anti-DNS rebinding on /dev, got %d", recEvil.Code)
+	}
+
+	rOK := httptest.NewRequest(http.MethodGet, "/dev", nil)
+	rOK.Host = "127.0.0.1:8080"
+	recOK := httptest.NewRecorder()
+	hOn.ServeHTTP(recOK, rOK)
+	if recOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /dev with DevUI=true and valid Host, got %d", recOK.Code)
+	}
+	csp := recOK.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "default-src 'none'") ||
+		!strings.Contains(csp, "script-src 'sha256-") ||
+		!strings.Contains(csp, "frame-ancestors 'none'") {
+		t.Fatalf("unexpected weak CSP on /dev: %q", csp)
+	}
+	body := recOK.Body.String()
+	if strings.Contains(body, "innerHTML") || strings.Contains(body, "insertAdjacentHTML") {
+		t.Fatal("XSS risk: dev_ui.html must never use innerHTML or insertAdjacentHTML")
+	}
+}

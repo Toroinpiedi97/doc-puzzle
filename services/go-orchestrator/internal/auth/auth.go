@@ -173,6 +173,7 @@ type Guard struct {
 	allowedOrigins map[string]struct{}
 	tickets        *TicketStore
 	limiter        *OwnerLimiter
+	allowDevUI     bool
 }
 
 func NewGuard(tokens, allowedHosts, allowedOrigins []string) *Guard {
@@ -203,6 +204,10 @@ func NewGuardWithSecurity(
 		tickets:        NewTicketStore(30 * time.Second),
 		limiter:        limiter,
 	}
+}
+
+func (g *Guard) SetAllowDevUI(enabled bool) {
+	g.allowDevUI = enabled
 }
 
 func (g *Guard) Tickets() *TicketStore {
@@ -311,6 +316,10 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		}
 
 		if r.URL.Path == "/v1/health/live" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		if g.allowDevUI && r.Method == http.MethodGet && (r.URL.Path == "/dev" || r.URL.Path == "/dev/") {
 			next.ServeHTTP(w, r)
 			return
 		}

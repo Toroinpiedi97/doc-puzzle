@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -22,9 +23,9 @@ const (
 )
 
 type Config struct {
-	Mode               Mode          `toml:"mode"`
-	ListenAddr         string        `toml:"listen_addr"`
-	RuntimeFile        string        `toml:"runtime_file"`
+	Mode                  Mode          `toml:"mode"`
+	ListenAddr            string        `toml:"listen_addr"`
+	RuntimeFile           string        `toml:"runtime_file"`
 	AuthTokens            []string      `toml:"auth_tokens"`
 	AdminTokens           []string      `toml:"admin_tokens"`
 	AllowedHosts          []string      `toml:"allowed_hosts"`
@@ -60,7 +61,9 @@ type Config struct {
 	RateLimitRPS          float64       `toml:"rate_limit_rps"`
 	RateLimitBurst        int           `toml:"rate_limit_burst"`
 	MaxInFlightPerOwner   int           `toml:"max_inflight_per_owner"`
+	DevUI                 bool          `toml:"dev_ui"`
 	WatchStdin            bool          `toml:"watch_stdin"`
+	OnlyBlocks            []string      `toml:"-"`
 	InternalToken         string        `toml:"-"`
 }
 
@@ -124,6 +127,7 @@ func Load(args []string) (Config, error) {
 	var adminTokensCSV string
 	var rateLimitRPS float64
 	var maxInFlightOwner int
+	var devUI bool
 	var watchStdin bool
 
 	fs.StringVar(&configFile, "config", "", "Path to optional TOML config file")
@@ -139,6 +143,7 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&adminTokensCSV, "admin-tokens", "", "Comma-separated Bearer tokens authorized for /v1/admin/* endpoints")
 	fs.Float64Var(&rateLimitRPS, "rate-limit-rps", -1, "Per-token request/file rate limit per second (0 disables)")
 	fs.IntVar(&maxInFlightOwner, "max-inflight-per-owner", -1, "Max concurrent jobs per owner token (0 disables)")
+	fs.BoolVar(&devUI, "dev-ui", false, "Enable opt-in Dev Playground UI at GET /dev (loopback only)")
 	fs.BoolVar(&watchStdin, "watch-stdin", false, "Exit cleanly when stdin reaches EOF (recommended for Tauri sidecar)")
 
 	if err := fs.Parse(args); err != nil {
@@ -356,6 +361,16 @@ func Load(args []string) (Config, error) {
 		}
 	}
 
+	if v := strings.ToLower(strings.TrimSpace(os.Getenv("DOC_PUZZLE_DEV_UI"))); v == "1" || v == "true" || v == "yes" {
+		cfg.DevUI = true
+	}
+	if devUI {
+		cfg.DevUI = true
+	}
+	if cfg.DevUI && cfg.Mode == ModeDaemon && !isLoopbackListenAddr(cfg.ListenAddr) {
+		return cfg, fmt.Errorf("--dev-ui non è consentito in modalità daemon su indirizzo non-loopback (%q)", cfg.ListenAddr)
+	}
+
 	internalTok, err := randomHex(32)
 	if err != nil {
 		return cfg, err
@@ -363,6 +378,15 @@ func Load(args []string) (Config, error) {
 	cfg.InternalToken = internalTok
 
 	return cfg, nil
+}
+
+func isLoopbackListenAddr(addr string) bool {
+	host, _, err := net.SplitHostPort(strings.TrimSpace(addr))
+	if err != nil {
+		host = strings.TrimSpace(addr)
+	}
+	host = strings.ToLower(strings.Trim(host, "[]"))
+	return host == "127.0.0.1" || host == "localhost" || host == "::1"
 }
 
 func randomHex(nBytes int) (string, error) {
@@ -385,6 +409,10 @@ func splitCSV(raw string) []string {
 }
 
 func resolveDefaultBlocksDir() string {
+	return ResolveDefaultBlocksDir()
+}
+
+func ResolveDefaultBlocksDir() string {
 	exe, _ := os.Executable()
 	exeDir := filepath.Dir(exe)
 	candidates := []string{
@@ -404,6 +432,10 @@ func resolveDefaultBlocksDir() string {
 }
 
 func resolveDefaultRustIngestBin() string {
+	return ResolveDefaultRustIngestBin()
+}
+
+func ResolveDefaultRustIngestBin() string {
 	exe, _ := os.Executable()
 	exeDir := filepath.Dir(exe)
 	binName := "rust-ingest"
