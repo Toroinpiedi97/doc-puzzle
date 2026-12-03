@@ -28,7 +28,9 @@ export type {
   JobStatus,
   KnownBlockName,
   PartyAddress,
+  ReloadReport,
   StageTimings,
+  SwicoS1BillingInfo,
   SwissQRBillSchema,
   SyncExtractResponse,
 } from "./types";

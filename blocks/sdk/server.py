@@ -211,7 +211,9 @@ def serve_block(
     env_conc_raw = os.environ.get("DOC_PUZZLE_MAX_CONCURRENCY", "").strip()
     env_conc = int(env_conc_raw) if env_conc_raw.isdigit() and int(env_conc_raw) > 0 else 1
     effective_workers = max_workers if max_workers is not None else env_conc
-    effective_rpcs = max_concurrent_rpcs if max_concurrent_rpcs is not None else effective_workers
+    base_rpcs = max_concurrent_rpcs if max_concurrent_rpcs is not None else effective_workers
+    # Reserve +1 concurrent RPC slot for non-blocking Health.Check / Describe probes.
+    effective_rpcs = base_rpcs + 1
 
     staging_env = os.environ.get("DOC_PUZZLE_STAGING_DIR", "").strip()
     staging_dir = Path(staging_env) if staging_env else None
@@ -230,7 +232,10 @@ def serve_block(
     )
     pb_grpc.add_ExtractionBlockServiceServicer_to_server(BlockServicer(block, staging_dir=staging_dir), server)
 
-    health_servicer = health.HealthServicer()
+    health_servicer = health.HealthServicer(
+        experimental_non_blocking=True,
+        experimental_thread_pool=futures.ThreadPoolExecutor(max_workers=1),
+    )
     health_pb2_grpc.add_HealthServicer_to_server(health_servicer, server)
     health_servicer.set("", health_pb2.HealthCheckResponse.SERVING)
     health_servicer.set(

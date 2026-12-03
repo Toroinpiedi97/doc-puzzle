@@ -21,10 +21,15 @@ import (
 	"doc-puzzle/internal/pipeline"
 	"doc-puzzle/internal/registry"
 	"doc-puzzle/internal/staging"
+	"doc-puzzle/internal/supervisor"
 )
 
 //go:embed openapi_v1.yaml
 var embeddedOpenAPI []byte
+
+type Reloader interface {
+	ReloadBlocks(ctx context.Context) (supervisor.ReloadReport, error)
+}
 
 type idempotencyRecord struct {
 	jobID     string
@@ -39,6 +44,7 @@ type Server struct {
 	staging  *staging.Manager
 	broker   *EventBroker
 	guard    *auth.Guard
+	reloader Reloader
 	logger   *slog.Logger
 	wg       sync.WaitGroup
 	idemMu   sync.Mutex
@@ -53,6 +59,18 @@ func NewServer(
 	guard *auth.Guard,
 	logger *slog.Logger,
 ) *Server {
+	return NewServerWithReloader(cfg, reg, runner, stg, guard, nil, logger)
+}
+
+func NewServerWithReloader(
+	cfg config.Config,
+	reg *registry.Registry,
+	runner *pipeline.Runner,
+	stg *staging.Manager,
+	guard *auth.Guard,
+	reloader Reloader,
+	logger *slog.Logger,
+) *Server {
 	return &Server{
 		cfg:      cfg,
 		reg:      reg,
@@ -60,6 +78,7 @@ func NewServer(
 		staging:  stg,
 		broker:   NewEventBroker(cfg.EventTTL),
 		guard:    guard,
+		reloader: reloader,
 		logger:   logger,
 		idemKeys: make(map[string]idempotencyRecord),
 	}
@@ -86,6 +105,7 @@ func (s *Server) Routes() http.Handler {
 	mux.HandleFunc("DELETE /v1/jobs/{id}", s.handleCancelJob)
 	mux.HandleFunc("POST /v1/jobs/{id}/ticket", s.handleIssueTicket)
 	mux.HandleFunc("GET /v1/jobs/{id}/stream", s.handleJobStreamSSE)
+	mux.HandleFunc("POST /v1/admin/reload", s.handleAdminReload)
 	return s.guard.Middleware(mux)
 }
 
@@ -176,7 +196,45 @@ func isNoCache(r *http.Request) bool {
 	return strings.Contains(strings.ToLower(r.Header.Get("Cache-Control")), "no-cache")
 }
 
+func (s *Server) handleAdminReload(w http.ResponseWriter, r *http.Request) {
+	if !s.guard.HasAdminTokens() || s.reloader == nil {
+		writeJSONError(w, http.StatusForbidden, "ADMIN_DISABLED", "Endpoint amministrativi disabilitati", false)
+		return
+	}
+	if !auth.IsAdminFromContext(r.Context()) {
+		writeJSONError(w, http.StatusForbidden, "ADMIN_REQUIRED", "Richiesto token amministratore", false)
+		return
+	}
+	report, err := s.reloader.ReloadBlocks(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "RELOAD_FAILED", err.Error(), false)
+		return
+	}
+	writeJSON(w, http.StatusOK, report)
+}
+
+func (s *Server) acquireOwnerInFlight(w http.ResponseWriter, ownerID string) (func(), bool) {
+	lim := s.guard.Limiter()
+	if lim == nil {
+		return func() {}, true
+	}
+	release, ok := lim.AcquireInFlight(ownerID)
+	if !ok {
+		w.Header().Set("Retry-After", "1")
+		writeJSONError(w, http.StatusTooManyRequests, "OWNER_CONCURRENCY_LIMIT", "Troppi job simultanei per questo token", true)
+		return nil, false
+	}
+	return release, true
+}
+
 func (s *Server) handleExtractSync(w http.ResponseWriter, r *http.Request) {
+	ownerID := auth.OwnerIDFromContext(r.Context())
+	releaseOwner, okOwner := s.acquireOwnerInFlight(w, ownerID)
+	if !okOwner {
+		return
+	}
+	defer releaseOwner()
+
 	releaseQueue, ok := s.runner.TryAcquireQueue()
 	if !ok {
 		w.Header().Set("Retry-After", "2")
@@ -255,8 +313,15 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	releaseOwner, okOwner := s.acquireOwnerInFlight(w, ownerID)
+	if !okOwner {
+		releaseIdemOnErr()
+		return
+	}
+
 	releaseQueue, ok := s.runner.TryAcquireQueue()
 	if !ok {
+		releaseOwner()
 		releaseIdemOnErr()
 		w.Header().Set("Retry-After", "2")
 		writeJSONError(w, http.StatusServiceUnavailable, "QUEUE_FULL", "Coda di elaborazione piena, riprovare tra poco", true)
@@ -269,6 +334,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	_ = rc.SetReadDeadline(time.Time{})
 	if err != nil {
 		releaseQueue()
+		releaseOwner()
 		releaseIdemOnErr()
 		writeUploadError(w, err)
 		return
@@ -287,6 +353,7 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	go func() {
 		defer s.wg.Done()
 		defer releaseQueue()
+		defer releaseOwner()
 		defer cancel()
 		defer func() {
 			if remErr := staging.SafeRemove(up.StagingPath); remErr != nil {

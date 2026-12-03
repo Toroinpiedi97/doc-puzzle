@@ -2,7 +2,6 @@ package gateway
 
 import (
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -14,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 
+	"doc-puzzle/internal/auth"
 	"doc-puzzle/internal/config"
 	"doc-puzzle/internal/pipeline"
 	"doc-puzzle/internal/staging"
@@ -48,20 +48,23 @@ type batchSummaryEvent struct {
 	DurationMs float64 `json:"duration_ms"`
 }
 
-// handleExtractBatch accepts up to MaxBatchSize files in a single multipart upload,
-// processes them concurrently across the worker pool, and streams each completion via SSE.
+// handleExtractBatch accepts up to MaxBatchSize files and MaxBatchBytes total,
+// enables HTTP/1.1 FullDuplex pipelining, enforces per-file rate/quota limits, isolates per-part
+// oversize errors, and streams each result incrementally via SSE.
 func (s *Server) handleExtractBatch(w http.ResponseWriter, r *http.Request) {
 	batchStart := time.Now()
-	maxBatch := s.cfg.MaxBatchSize
-	if maxBatch <= 0 {
-		maxBatch = 20
+	maxFiles := s.cfg.MaxBatchSize
+	if maxFiles <= 0 {
+		maxFiles = 20
+	}
+	maxBatchBytes := s.cfg.MaxBatchBytes
+	if maxBatchBytes <= 0 {
+		maxBatchBytes = s.cfg.MaxUploadBytes*int64(maxFiles) + (1024 * 1024)
 	}
 
 	rc := http.NewResponseController(w)
+	_ = rc.EnableFullDuplex()
 	_ = rc.SetReadDeadline(time.Now().Add(120 * time.Second))
-
-	maxTotalBytes := s.cfg.MaxUploadBytes*int64(maxBatch) + (1024 * 1024)
-	r.Body = http.MaxBytesReader(w, r.Body, maxTotalBytes)
 
 	mr, err := r.MultipartReader()
 	if err != nil {
@@ -70,160 +73,128 @@ func (s *Server) handleExtractBatch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	var blockName string
-	hints := make(map[string]string)
-	var items []batchItem
-
-	cleanupAll := func() {
-		for _, it := range items {
-			_ = staging.SafeRemove(it.StagingPath)
-		}
-	}
-
-	for {
-		part, pErr := mr.NextPart()
-		if pErr == io.EOF {
-			break
-		}
-		if pErr != nil {
-			_ = rc.SetReadDeadline(time.Time{})
-			cleanupAll()
-			var maxErr *http.MaxBytesError
-			if errors.As(pErr, &maxErr) {
-				writeJSONError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "Batch supera il limite massimo consentito", false)
-				return
-			}
-			writeJSONError(w, http.StatusBadRequest, "INVALID_MULTIPART", "Errore lettura streaming multipart batch", false)
-			return
-		}
-
-		name := part.FormName()
-		switch name {
-		case "block_name":
-			raw, _ := io.ReadAll(io.LimitReader(part, 1024))
-			_ = part.Close()
-			blockName = strings.TrimSpace(string(raw))
-		case "hints":
-			raw, _ := io.ReadAll(io.LimitReader(part, 64*1024))
-			_ = part.Close()
-			if len(raw) > 0 {
-				if jsonErr := json.Unmarshal(raw, &hints); jsonErr != nil {
-					_ = rc.SetReadDeadline(time.Time{})
-					cleanupAll()
-					writeJSONError(w, http.StatusBadRequest, "INVALID_HINTS", "Campo hints JSON non valido", false)
-					return
-				}
-			}
-		case "file", "files":
-			if len(items) >= maxBatch {
-				_ = part.Close()
-				_ = rc.SetReadDeadline(time.Time{})
-				cleanupAll()
-				writeJSONError(w, http.StatusRequestEntityTooLarge, "BATCH_LIMIT_EXCEEDED", fmt.Sprintf("Massimo %d file per batch", maxBatch), false)
-				return
-			}
-
-			upStart := time.Now()
-			fname := part.FileName()
-			if fname == "" {
-				fname = fmt.Sprintf("file-%d.bin", len(items))
-			}
-			itemID := uuid.NewString()
-			tmpFile, tmpPath, createErr := s.staging.CreateJobTemp(itemID)
-			if createErr != nil {
-				_ = part.Close()
-				_ = rc.SetReadDeadline(time.Time{})
-				cleanupAll()
-				writeJSONError(w, http.StatusInternalServerError, "STAGING_ERROR", "Errore storage temporaneo", false)
-				return
-			}
-
-			n, shaHex, copyErr := staging.CopyAndHash(tmpFile, part, s.cfg.MaxUploadBytes+1)
-			_ = part.Close()
-			closeErr := tmpFile.Close()
-			if copyErr != nil || closeErr != nil || n == 0 || n > s.cfg.MaxUploadBytes {
-				_ = staging.SafeRemove(tmpPath)
-				_ = rc.SetReadDeadline(time.Time{})
-				cleanupAll()
-				if n > s.cfg.MaxUploadBytes {
-					writeJSONError(w, http.StatusRequestEntityTooLarge, "PAYLOAD_TOO_LARGE", "File nel batch supera il limite consentito", false)
-					return
-				}
-				writeJSONError(w, http.StatusBadRequest, "INVALID_FILE", "File vuoto o non leggibile nel batch", false)
-				return
-			}
-			if sealErr := s.staging.SealReadOnly(tmpPath); sealErr != nil {
-				_ = staging.SafeRemove(tmpPath)
-				_ = rc.SetReadDeadline(time.Time{})
-				cleanupAll()
-				writeJSONError(w, http.StatusInternalServerError, "STAGING_SEAL_ERROR", "Errore permessi staging", false)
-				return
-			}
-
-			items = append(items, batchItem{
-				Index:       len(items),
-				Filename:    fname,
-				StagingPath: tmpPath,
-				FileSHA256:  shaHex,
-				UploadDur:   time.Since(upStart),
-			})
-		default:
-			_ = part.Close()
-		}
-	}
-
-	_ = rc.SetReadDeadline(time.Time{})
-	_ = rc.SetWriteDeadline(time.Time{})
-
-	if blockName == "" {
-		cleanupAll()
-		writeJSONError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Campo 'block_name' obbligatorio", false)
-		return
-	}
-	if len(items) == 0 {
-		cleanupAll()
-		writeJSONError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Almeno un campo 'file' o 'files' obbligatorio", false)
-		return
-	}
-	if _, exists := s.reg.Get(blockName); !exists {
-		cleanupAll()
-		writeJSONError(w, http.StatusNotFound, "BLOCK_NOT_FOUND", "Blocco non registrato", false)
-		return
-	}
-
-	flusher, ok := w.(http.Flusher)
-	if !ok {
-		cleanupAll()
-		writeJSONError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "Streaming non supportato", false)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/event-stream")
-	w.Header().Set("Cache-Control", "no-cache")
-	w.Header().Set("Connection", "keep-alive")
-	w.Header().Set("X-Accel-Buffering", "no")
-	w.WriteHeader(http.StatusOK)
-	flusher.Flush()
-
-	defer cleanupAll()
-
+	ownerID := auth.OwnerIDFromContext(r.Context())
+	limiter := s.guard.Limiter()
 	noCache := isNoCache(r)
+
 	fanout := s.cfg.MaxConcurrency
 	if fanout <= 0 {
 		fanout = 4
 	}
-	if fanout > len(items) {
-		fanout = len(items)
-	}
 	fanSem := make(chan struct{}, fanout)
-	eventsCh := make(chan batchItemEvent, len(items))
 
-	var wg sync.WaitGroup
-	for _, it := range items {
-		it := it
+	var (
+		blockName     string
+		hints         = make(map[string]string)
+		bufferedItems []batchItem
+		bufferedFails []batchItemEvent
+		sseStarted    bool
+		flusher       http.Flusher
+		eventsCh      chan batchItemEvent
+		writerDone    chan struct{}
+		wg            sync.WaitGroup
+		totalFiles    int
+		totalBytes    int64
+	)
+
+	cleanupBuffered := func() {
+		for _, it := range bufferedItems {
+			_ = staging.SafeRemove(it.StagingPath)
+		}
+	}
+
+	startSSE := func() bool {
+		if sseStarted {
+			return true
+		}
+		if _, exists := s.reg.Get(blockName); !exists {
+			return false
+		}
+		f, ok := w.(http.Flusher)
+		if !ok {
+			return false
+		}
+		flusher = f
+		_ = rc.SetWriteDeadline(time.Time{})
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.Header().Set("Cache-Control", "no-cache")
+		w.Header().Set("Connection", "keep-alive")
+		w.Header().Set("X-Accel-Buffering", "no")
+		w.WriteHeader(http.StatusOK)
+		flusher.Flush()
+		sseStarted = true
+
+		eventsCh = make(chan batchItemEvent, maxFiles*2)
+		writerDone = make(chan struct{})
+		return true
+	}
+
+	var succeeded, failed int
+	launchSSEWriter := func() {
+		go func() {
+			defer close(writerDone)
+			for ev := range eventsCh {
+				if ev.Status == StatusCompleted {
+					succeeded++
+				} else {
+					failed++
+				}
+				raw, _ := json.Marshal(ev)
+				if _, wErr := fmt.Fprintf(w, "event: batch_item\ndata: %s\n\n", raw); wErr != nil {
+					return
+				}
+				flusher.Flush()
+			}
+		}()
+	}
+
+	emitOrBufferEvent := func(ev batchItemEvent) {
+		if sseStarted {
+			eventsCh <- ev
+		} else {
+			bufferedFails = append(bufferedFails, ev)
+		}
+	}
+
+	dispatchItem := func(it batchItem) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
+			defer func() { _ = staging.SafeRemove(it.StagingPath) }()
+
+			jobID := uuid.NewString()
+			if limiter != nil {
+				if allowed, retrySec := limiter.AllowN(ownerID, 1); !allowed {
+					eventsCh <- batchItemEvent{
+						Index:        it.Index,
+						Filename:     it.Filename,
+						JobID:        jobID,
+						Status:       StatusFailed,
+						ErrorCode:    "RATE_LIMITED",
+						ErrorMessage: fmt.Sprintf("Limite per token superato (riprovare tra %ds)", retrySec),
+						Retryable:    true,
+					}
+					return
+				}
+			}
+
+			var releaseOwner = func() {}
+			if limiter != nil {
+				for {
+					rel, okOwner := limiter.AcquireInFlight(ownerID)
+					if okOwner {
+						releaseOwner = rel
+						break
+					}
+					select {
+					case <-time.After(25 * time.Millisecond):
+					case <-r.Context().Done():
+						return
+					}
+				}
+			}
+			defer releaseOwner()
+
 			select {
 			case fanSem <- struct{}{}:
 				defer func() { <-fanSem }()
@@ -231,7 +202,6 @@ func (s *Server) handleExtractBatch(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 
-			jobID := uuid.NewString()
 			res, execErr := s.runner.Execute(r.Context(), pipeline.JobInput{
 				JobID:      jobID,
 				FileURI:    staging.FileURI(it.StagingPath),
@@ -240,7 +210,6 @@ func (s *Server) handleExtractBatch(w http.ResponseWriter, r *http.Request) {
 				Hints:      hints,
 				NoCache:    noCache,
 			})
-			_ = staging.SafeRemove(it.StagingPath)
 
 			if execErr != nil {
 				code, msg, retryable := sanitizeError(execErr)
@@ -271,28 +240,252 @@ func (s *Server) handleExtractBatch(w http.ResponseWriter, r *http.Request) {
 		}()
 	}
 
-	go func() {
-		wg.Wait()
-		close(eventsCh)
-	}()
-
-	succeeded := 0
-	failed := 0
-	for ev := range eventsCh {
-		if ev.Status == StatusCompleted {
-			succeeded++
-		} else {
-			failed++
+	for {
+		part, pErr := mr.NextPart()
+		if pErr == io.EOF {
+			break
 		}
-		raw, _ := json.Marshal(ev)
-		if _, err := fmt.Fprintf(w, "event: batch_item\ndata: %s\n\n", raw); err != nil {
+		if pErr != nil {
+			_ = rc.SetReadDeadline(time.Time{})
+			cleanupBuffered()
+			if sseStarted {
+				emitOrBufferEvent(batchItemEvent{
+					Index:        totalFiles,
+					Filename:     "",
+					JobID:        uuid.NewString(),
+					Status:       StatusFailed,
+					ErrorCode:    "INVALID_MULTIPART",
+					ErrorMessage: "Stream multipart interrotto o non valido",
+					Retryable:    false,
+				})
+				break
+			}
+			writeJSONError(w, http.StatusBadRequest, "INVALID_MULTIPART", "Errore lettura streaming multipart batch", false)
 			return
 		}
-		flusher.Flush()
+
+		name := part.FormName()
+		switch name {
+		case "block_name":
+			raw, _ := io.ReadAll(io.LimitReader(part, 1024))
+			_ = part.Close()
+			blockName = strings.TrimSpace(string(raw))
+			if blockName != "" && len(bufferedItems) == 0 && len(bufferedFails) == 0 {
+				if _, exists := s.reg.Get(blockName); exists && startSSE() {
+					launchSSEWriter()
+				}
+			}
+		case "hints":
+			raw, _ := io.ReadAll(io.LimitReader(part, 64*1024))
+			_ = part.Close()
+			if len(raw) > 0 {
+				if jsonErr := json.Unmarshal(raw, &hints); jsonErr != nil {
+					_ = rc.SetReadDeadline(time.Time{})
+					cleanupBuffered()
+					if !sseStarted {
+						writeJSONError(w, http.StatusBadRequest, "INVALID_HINTS", "Campo hints JSON non valido", false)
+						return
+					}
+				}
+			}
+		case "file", "files":
+			if totalFiles >= maxFiles {
+				_ = part.Close()
+				_ = rc.SetReadDeadline(time.Time{})
+				if !sseStarted {
+					cleanupBuffered()
+					writeJSONError(w, http.StatusRequestEntityTooLarge, "BATCH_LIMIT_EXCEEDED", fmt.Sprintf("Massimo %d file per batch", maxFiles), false)
+					return
+				}
+				// Ignore trailing parts past maxFiles after SSE started, or break safely
+				emitOrBufferEvent(batchItemEvent{
+					Index:        totalFiles,
+					Filename:     part.FileName(),
+					JobID:        uuid.NewString(),
+					Status:       StatusFailed,
+					ErrorCode:    "BATCH_LIMIT_EXCEEDED",
+					ErrorMessage: fmt.Sprintf("Massimo %d file per batch", maxFiles),
+					Retryable:    false,
+				})
+				totalFiles++
+				goto finishLoop
+			}
+
+			itemIdx := totalFiles
+			totalFiles++
+			upStart := time.Now()
+			fname := part.FileName()
+			if fname == "" {
+				fname = fmt.Sprintf("file-%d.bin", itemIdx)
+			}
+
+			remBatch := maxBatchBytes - totalBytes
+			if remBatch <= 0 {
+				_ = part.Close()
+				if !sseStarted {
+					cleanupBuffered()
+					writeJSONError(w, http.StatusRequestEntityTooLarge, "BATCH_BYTES_EXCEEDED", "Dimensione totale batch superata", false)
+					return
+				}
+				emitOrBufferEvent(batchItemEvent{
+					Index:        itemIdx,
+					Filename:     fname,
+					JobID:        uuid.NewString(),
+					Status:       StatusFailed,
+					ErrorCode:    "BATCH_BYTES_EXCEEDED",
+					ErrorMessage: "Dimensione totale batch superata",
+					Retryable:    false,
+				})
+				goto finishLoop
+			}
+
+			itemID := uuid.NewString()
+			tmpFile, tmpPath, createErr := s.staging.CreateJobTemp(itemID)
+			if createErr != nil {
+				_ = part.Close()
+				emitOrBufferEvent(batchItemEvent{
+					Index:        itemIdx,
+					Filename:     fname,
+					JobID:        itemID,
+					Status:       StatusFailed,
+					ErrorCode:    "STAGING_ERROR",
+					ErrorMessage: "Errore storage temporaneo",
+					Retryable:    false,
+				})
+				continue
+			}
+
+			readLimit := min(s.cfg.MaxUploadBytes, remBatch) + 1
+			n, shaHex, copyErr := staging.CopyAndHash(tmpFile, part, readLimit)
+			closeErr := tmpFile.Close()
+			totalBytes += n
+
+			if n > s.cfg.MaxUploadBytes {
+				_ = staging.SafeRemove(tmpPath)
+				// Drain remainder of this oversized part up to a bounded cap so subsequent parts remain readable.
+				drainCap := min(s.cfg.MaxUploadBytes*2, maxBatchBytes-totalBytes)
+				if drainCap < 0 {
+					drainCap = 0
+				}
+				drained, _ := io.Copy(io.Discard, io.LimitReader(part, drainCap+1))
+				_ = part.Close()
+				totalBytes += drained
+
+				emitOrBufferEvent(batchItemEvent{
+					Index:        itemIdx,
+					Filename:     fname,
+					JobID:        itemID,
+					Status:       StatusFailed,
+					ErrorCode:    "PAYLOAD_TOO_LARGE",
+					ErrorMessage: "File nel batch supera il limite massimo consentito",
+					Retryable:    false,
+				})
+				if drained > drainCap || totalBytes > maxBatchBytes {
+					goto finishLoop
+				}
+				continue
+			}
+
+			_ = part.Close()
+
+			if totalBytes > maxBatchBytes {
+				_ = staging.SafeRemove(tmpPath)
+				emitOrBufferEvent(batchItemEvent{
+					Index:        itemIdx,
+					Filename:     fname,
+					JobID:        itemID,
+					Status:       StatusFailed,
+					ErrorCode:    "BATCH_BYTES_EXCEEDED",
+					ErrorMessage: "Dimensione totale batch superata",
+					Retryable:    false,
+				})
+				goto finishLoop
+			}
+
+			if copyErr != nil || closeErr != nil || n == 0 {
+				_ = staging.SafeRemove(tmpPath)
+				emitOrBufferEvent(batchItemEvent{
+					Index:        itemIdx,
+					Filename:     fname,
+					JobID:        itemID,
+					Status:       StatusFailed,
+					ErrorCode:    "INVALID_FILE",
+					ErrorMessage: "File vuoto o non leggibile nel batch",
+					Retryable:    false,
+				})
+				continue
+			}
+
+			if sealErr := s.staging.SealReadOnly(tmpPath); sealErr != nil {
+				_ = staging.SafeRemove(tmpPath)
+				emitOrBufferEvent(batchItemEvent{
+					Index:        itemIdx,
+					Filename:     fname,
+					JobID:        itemID,
+					Status:       StatusFailed,
+					ErrorCode:    "STAGING_SEAL_ERROR",
+					ErrorMessage: "Errore permessi staging",
+					Retryable:    false,
+				})
+				continue
+			}
+
+			item := batchItem{
+				Index:       itemIdx,
+				Filename:    fname,
+				StagingPath: tmpPath,
+				FileSHA256:  shaHex,
+				UploadDur:   time.Since(upStart),
+			}
+			if sseStarted {
+				dispatchItem(item)
+			} else {
+				bufferedItems = append(bufferedItems, item)
+			}
+		default:
+			_ = part.Close()
+		}
 	}
 
+finishLoop:
+	_ = rc.SetReadDeadline(time.Time{})
+
+	if !sseStarted {
+		if blockName == "" {
+			cleanupBuffered()
+			writeJSONError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Campo 'block_name' obbligatorio", false)
+			return
+		}
+		if totalFiles == 0 {
+			cleanupBuffered()
+			writeJSONError(w, http.StatusBadRequest, "INVALID_ARGUMENT", "Almeno un campo 'file' o 'files' obbligatorio", false)
+			return
+		}
+		if _, exists := s.reg.Get(blockName); !exists {
+			cleanupBuffered()
+			writeJSONError(w, http.StatusNotFound, "BLOCK_NOT_FOUND", "Blocco non registrato", false)
+			return
+		}
+		if !startSSE() {
+			cleanupBuffered()
+			writeJSONError(w, http.StatusInternalServerError, "SSE_UNSUPPORTED", "Streaming non supportato", false)
+			return
+		}
+		launchSSEWriter()
+		for _, failEv := range bufferedFails {
+			eventsCh <- failEv
+		}
+		for _, it := range bufferedItems {
+			dispatchItem(it)
+		}
+	}
+
+	wg.Wait()
+	close(eventsCh)
+	<-writerDone
+
 	summary := batchSummaryEvent{
-		Total:      len(items),
+		Total:      totalFiles,
 		Succeeded:  succeeded,
 		Failed:     failed,
 		DurationMs: float64(time.Since(batchStart).Microseconds()) / 1000.0,
@@ -315,6 +508,13 @@ func (s *Server) handleExtractLocal(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "LOCAL_FAST_PATH_DISABLED", "Endpoint locale abilitato solo in modalità sidecar con --allow-local-roots", false)
 		return
 	}
+
+	ownerID := auth.OwnerIDFromContext(r.Context())
+	releaseOwner, okOwner := s.acquireOwnerInFlight(w, ownerID)
+	if !okOwner {
+		return
+	}
+	defer releaseOwner()
 
 	releaseQueue, ok := s.runner.TryAcquireQueue()
 	if !ok {

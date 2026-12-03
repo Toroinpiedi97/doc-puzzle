@@ -11,6 +11,9 @@ services:
       DOC_PUZZLE_TOKEN: ${DOC_PUZZLE_TOKEN:-dev-local-token-change-me}
       DOC_PUZZLE_ALLOWED_HOSTS: ${DOC_PUZZLE_ALLOWED_HOSTS:-127.0.0.1,localhost,doc-puzzle}
       DOC_PUZZLE_ALLOWED_ORIGINS: ${DOC_PUZZLE_ALLOWED_ORIGINS:-http://localhost:3000,http://localhost:5173}
+    # In produzione montare eventuali blocchi custom in sola lettura (:ro):
+    # volumes:
+    #   - ./blocks:/app/blocks:ro
     tmpfs:
       - /tmp:rw,noexec,nosuid,size=512m
     healthcheck:

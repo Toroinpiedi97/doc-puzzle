@@ -10,6 +10,7 @@ import type {
   JobEvent,
   JobProgressEvent,
   KnownBlockName,
+  ReloadReport,
   SyncExtractResponse,
 } from "./types";
 
@@ -128,6 +129,18 @@ export class DocPuzzleClient {
     }
     const data = (await res.json()) as { blocks: BlockDescriptor[] };
     return data.blocks ?? [];
+  }
+
+  public async reloadBlocks(signal?: AbortSignal): Promise<ReloadReport> {
+    const res = await this.fetchImpl(`${this.baseUrl}/v1/admin/reload`, {
+      method: "POST",
+      headers: await this.buildHeaders(),
+      signal,
+    });
+    if (!res.ok) {
+      throw await httpResponseToError(res);
+    }
+    return (await res.json()) as ReloadReport;
   }
 
   public async extractKnownBlock<K extends KnownBlockName>(
@@ -662,6 +675,7 @@ function safeParsePayload<TPayload>(
 
 async function httpResponseToError(response: Response, jobId?: string): Promise<DocPuzzleError> {
   const retryable = response.status === 429 || response.status === 503 || response.status === 504;
+  const requestId = response.headers.get("X-Request-Id") ?? undefined;
   const text = (await response.text().catch(() => "")).trim();
   try {
     const parsed = JSON.parse(text) as { error_code?: string; error_message?: string; retryable?: boolean };
@@ -672,6 +686,7 @@ async function httpResponseToError(response: Response, jobId?: string): Promise<
         httpStatus: response.status,
         retryable: parsed.retryable ?? retryable,
         jobId,
+        requestId,
       });
     }
   } catch {
@@ -683,6 +698,7 @@ async function httpResponseToError(response: Response, jobId?: string): Promise<
     httpStatus: response.status,
     retryable,
     jobId,
+    requestId,
   });
 }
 

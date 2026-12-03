@@ -25,23 +25,24 @@ type Config struct {
 	Mode               Mode          `toml:"mode"`
 	ListenAddr         string        `toml:"listen_addr"`
 	RuntimeFile        string        `toml:"runtime_file"`
-	AuthTokens         []string      `toml:"auth_tokens"`
-	AllowedHosts       []string      `toml:"allowed_hosts"`
-	AllowedOrigins     []string      `toml:"allowed_origins"`
-	BlocksDir          string        `toml:"blocks_dir"`
-	StagingDir         string        `toml:"staging_dir"`
-	RustIngestBin      string        `toml:"rust_ingest_bin"`
-	ExternalIngestAddr string        `toml:"external_ingest_addr"`
-	PythonStandalone   string        `toml:"python_standalone"`
-	MaxUploadBytes     int64         `toml:"max_upload_bytes"`
-	MaxPages           uint32        `toml:"max_pages"`
-	MaxPixels          uint64        `toml:"max_pixels"`
-	MaxTextBytes       uint32        `toml:"max_text_bytes"`
-	MaxConcurrency     int           `toml:"max_concurrency"`
-	MaxQueueDepth      int           `toml:"max_queue_depth"`
-	JobTimeout         time.Duration `toml:"job_timeout"`
-	IngestTimeout      time.Duration `toml:"ingest_timeout"`
-	BlockTimeout       time.Duration `toml:"block_timeout"`
+	AuthTokens            []string      `toml:"auth_tokens"`
+	AdminTokens           []string      `toml:"admin_tokens"`
+	AllowedHosts          []string      `toml:"allowed_hosts"`
+	AllowedOrigins        []string      `toml:"allowed_origins"`
+	BlocksDir             string        `toml:"blocks_dir"`
+	StagingDir            string        `toml:"staging_dir"`
+	RustIngestBin         string        `toml:"rust_ingest_bin"`
+	ExternalIngestAddr    string        `toml:"external_ingest_addr"`
+	PythonStandalone      string        `toml:"python_standalone"`
+	MaxUploadBytes        int64         `toml:"max_upload_bytes"`
+	MaxPages              uint32        `toml:"max_pages"`
+	MaxPixels             uint64        `toml:"max_pixels"`
+	MaxTextBytes          uint32        `toml:"max_text_bytes"`
+	MaxConcurrency        int           `toml:"max_concurrency"`
+	MaxQueueDepth         int           `toml:"max_queue_depth"`
+	JobTimeout            time.Duration `toml:"job_timeout"`
+	IngestTimeout         time.Duration `toml:"ingest_timeout"`
+	BlockTimeout          time.Duration `toml:"block_timeout"`
 	EventTTL              time.Duration `toml:"event_ttl"`
 	QuarantineTTL         time.Duration `toml:"quarantine_ttl"`
 	BlockReplicasOverride string        `toml:"block_replicas"`
@@ -51,7 +52,14 @@ type Config struct {
 	IPCTransport          string        `toml:"ipc_transport"` // "auto" | "uds" | "tcp"
 	AllowLocalRoots       []string      `toml:"allow_local_roots"`
 	MaxBatchSize          int           `toml:"max_batch_size"`
+	MaxBatchBytes         int64         `toml:"max_batch_bytes"`
 	IdleCheckInterval     time.Duration `toml:"idle_check_interval"`
+	HealthCheckInterval   time.Duration `toml:"health_check_interval"`
+	WorkerMaxJobs         int64         `toml:"worker_max_jobs"`
+	WorkerMaxRSSMB        int64         `toml:"worker_max_rss_mb"`
+	RateLimitRPS          float64       `toml:"rate_limit_rps"`
+	RateLimitBurst        int           `toml:"rate_limit_burst"`
+	MaxInFlightPerOwner   int           `toml:"max_inflight_per_owner"`
 	WatchStdin            bool          `toml:"watch_stdin"`
 	InternalToken         string        `toml:"-"`
 }
@@ -72,23 +80,30 @@ func Default() Config {
 			"http://localhost:3000",
 			"http://localhost:5173",
 		},
-		MaxUploadBytes:    25 * 1024 * 1024,
-		MaxPages:          100,
-		MaxPixels:         50_000_000,
-		MaxTextBytes:      512 * 1024,
-		MaxConcurrency:    4,
-		MaxQueueDepth:     32,
-		JobTimeout:        2 * time.Minute,
-		IngestTimeout:     10 * time.Second,
-		BlockTimeout:      45 * time.Second,
-		EventTTL:          30 * time.Minute,
-		QuarantineTTL:     15 * time.Minute,
-		CacheMaxEntries:   256,
-		CacheMaxBytes:     32 * 1024 * 1024,
-		CacheTTL:          5 * time.Minute,
-		IPCTransport:      "auto",
-		MaxBatchSize:      20,
-		IdleCheckInterval: 15 * time.Second,
+		MaxUploadBytes:      25 * 1024 * 1024,
+		MaxPages:            100,
+		MaxPixels:           50_000_000,
+		MaxTextBytes:        512 * 1024,
+		MaxConcurrency:      4,
+		MaxQueueDepth:       32,
+		JobTimeout:          2 * time.Minute,
+		IngestTimeout:       10 * time.Second,
+		BlockTimeout:        45 * time.Second,
+		EventTTL:            30 * time.Minute,
+		QuarantineTTL:       15 * time.Minute,
+		CacheMaxEntries:     256,
+		CacheMaxBytes:       32 * 1024 * 1024,
+		CacheTTL:            5 * time.Minute,
+		IPCTransport:        "auto",
+		MaxBatchSize:        20,
+		MaxBatchBytes:       100 * 1024 * 1024,
+		IdleCheckInterval:   15 * time.Second,
+		HealthCheckInterval: 30 * time.Second,
+		WorkerMaxJobs:       1000,
+		WorkerMaxRSSMB:      512,
+		RateLimitRPS:        0,
+		RateLimitBurst:      20,
+		MaxInFlightPerOwner: -1, // resolved per mode in Load(): 0 in sidecar, MaxQueueDepth/2 in daemon
 	}
 }
 
@@ -106,6 +121,9 @@ func Load(args []string) (Config, error) {
 	var externalIngest string
 	var ipcTransport string
 	var allowLocalRoots string
+	var adminTokensCSV string
+	var rateLimitRPS float64
+	var maxInFlightOwner int
 	var watchStdin bool
 
 	fs.StringVar(&configFile, "config", "", "Path to optional TOML config file")
@@ -118,6 +136,9 @@ func Load(args []string) (Config, error) {
 	fs.StringVar(&externalIngest, "ingest-addr", "", "External rust-ingest gRPC address")
 	fs.StringVar(&ipcTransport, "ipc-transport", "", "Internal gRPC transport: auto | uds | tcp")
 	fs.StringVar(&allowLocalRoots, "allow-local-roots", "", "Comma-separated whitelisted dirs for sidecar /v1/extract/local")
+	fs.StringVar(&adminTokensCSV, "admin-tokens", "", "Comma-separated Bearer tokens authorized for /v1/admin/* endpoints")
+	fs.Float64Var(&rateLimitRPS, "rate-limit-rps", -1, "Per-token request/file rate limit per second (0 disables)")
+	fs.IntVar(&maxInFlightOwner, "max-inflight-per-owner", -1, "Max concurrent jobs per owner token (0 disables)")
 	fs.BoolVar(&watchStdin, "watch-stdin", false, "Exit cleanly when stdin reaches EOF (recommended for Tauri sidecar)")
 
 	if err := fs.Parse(args); err != nil {
@@ -260,6 +281,58 @@ func Load(args []string) (Config, error) {
 			cfg.MaxQueueDepth = n
 		}
 	}
+	if v := os.Getenv("DOC_PUZZLE_MAX_BATCH_FILES"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			cfg.MaxBatchSize = n
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_MAX_BATCH_BYTES"); v != "" {
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n > 0 {
+			cfg.MaxBatchBytes = n
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_HEALTH_INTERVAL"); v != "" {
+		if d, err := time.ParseDuration(strings.TrimSpace(v)); err == nil && d >= 0 {
+			cfg.HealthCheckInterval = d
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_WORKER_MAX_JOBS"); v != "" {
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
+			cfg.WorkerMaxJobs = n
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_WORKER_MAX_RSS_MB"); v != "" {
+		if n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64); err == nil && n >= 0 {
+			cfg.WorkerMaxRSSMB = n
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_ADMIN_TOKENS"); v != "" {
+		cfg.AdminTokens = splitCSV(v)
+	}
+	if adminTokensCSV != "" {
+		cfg.AdminTokens = splitCSV(adminTokensCSV)
+	}
+	if v := os.Getenv("DOC_PUZZLE_RATE_LIMIT_RPS"); v != "" {
+		if f, err := strconv.ParseFloat(strings.TrimSpace(v), 64); err == nil && f >= 0 {
+			cfg.RateLimitRPS = f
+		}
+	}
+	if rateLimitRPS >= 0 {
+		cfg.RateLimitRPS = rateLimitRPS
+	}
+	if v := os.Getenv("DOC_PUZZLE_RATE_LIMIT_BURST"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+			cfg.RateLimitBurst = n
+		}
+	}
+	if v := os.Getenv("DOC_PUZZLE_MAX_INFLIGHT_PER_OWNER"); v != "" {
+		if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n >= 0 {
+			cfg.MaxInFlightPerOwner = n
+		}
+	}
+	if maxInFlightOwner >= 0 {
+		cfg.MaxInFlightPerOwner = maxInFlightOwner
+	}
 
 	if len(cfg.AuthTokens) == 0 {
 		if cfg.Mode == ModeSidecar {
@@ -270,6 +343,16 @@ func Load(args []string) (Config, error) {
 			cfg.AuthTokens = []string{tok}
 		} else {
 			return cfg, fmt.Errorf("DOC_PUZZLE_TOKEN obbligatorio in modalità daemon")
+		}
+	}
+	if cfg.Mode == ModeSidecar && len(cfg.AdminTokens) == 0 {
+		cfg.AdminTokens = append([]string(nil), cfg.AuthTokens...)
+	}
+	if cfg.MaxInFlightPerOwner < 0 {
+		if cfg.Mode == ModeSidecar {
+			cfg.MaxInFlightPerOwner = 0
+		} else {
+			cfg.MaxInFlightPerOwner = max(2, cfg.MaxQueueDepth/2)
 		}
 	}
 

@@ -18,6 +18,7 @@ type ctxKey string
 
 const (
 	ownerIDKey ctxKey = "doc_puzzle_owner_id"
+	adminKey   ctxKey = "doc_puzzle_is_admin"
 	traceKey   ctxKey = "doc_puzzle_trace_ctx"
 )
 
@@ -41,6 +42,15 @@ func OwnerIDFromContext(ctx context.Context) string {
 
 func WithOwnerID(ctx context.Context, ownerID string) context.Context {
 	return context.WithValue(ctx, ownerIDKey, ownerID)
+}
+
+func IsAdminFromContext(ctx context.Context) bool {
+	v, _ := ctx.Value(adminKey).(bool)
+	return v
+}
+
+func WithAdmin(ctx context.Context, isAdmin bool) context.Context {
+	return context.WithValue(ctx, adminKey, isAdmin)
 }
 
 func TraceFromContext(ctx context.Context) TraceContext {
@@ -158,12 +168,21 @@ func (ts *TicketStore) Consume(ticket, jobID string) (string, bool) {
 
 type Guard struct {
 	tokens         []string
+	adminTokens    []string
 	allowedHosts   map[string]struct{}
 	allowedOrigins map[string]struct{}
 	tickets        *TicketStore
+	limiter        *OwnerLimiter
 }
 
 func NewGuard(tokens, allowedHosts, allowedOrigins []string) *Guard {
+	return NewGuardWithSecurity(tokens, nil, allowedHosts, allowedOrigins, nil)
+}
+
+func NewGuardWithSecurity(
+	tokens, adminTokens, allowedHosts, allowedOrigins []string,
+	limiter *OwnerLimiter,
+) *Guard {
 	hosts := make(map[string]struct{}, len(allowedHosts))
 	for _, h := range allowedHosts {
 		if clean := strings.ToLower(strings.TrimSpace(h)); clean != "" {
@@ -178,14 +197,24 @@ func NewGuard(tokens, allowedHosts, allowedOrigins []string) *Guard {
 	}
 	return &Guard{
 		tokens:         tokens,
+		adminTokens:    adminTokens,
 		allowedHosts:   hosts,
 		allowedOrigins: origins,
 		tickets:        NewTicketStore(30 * time.Second),
+		limiter:        limiter,
 	}
 }
 
 func (g *Guard) Tickets() *TicketStore {
 	return g.tickets
+}
+
+func (g *Guard) Limiter() *OwnerLimiter {
+	return g.limiter
+}
+
+func (g *Guard) HasAdminTokens() bool {
+	return len(g.adminTokens) > 0
 }
 
 func (g *Guard) ValidateHost(r *http.Request) bool {
@@ -211,24 +240,46 @@ func (g *Guard) ValidateOrigin(origin string) bool {
 }
 
 func (g *Guard) AuthenticateBearer(r *http.Request) (string, bool) {
+	ownerID, _, ok := g.authenticateBearerWithRole(r)
+	return ownerID, ok
+}
+
+func (g *Guard) authenticateBearerWithRole(r *http.Request) (ownerID string, isAdmin bool, ok bool) {
 	hdr := r.Header.Get("Authorization")
 	if !strings.HasPrefix(hdr, "Bearer ") {
-		return "", false
+		return "", false, false
 	}
 	provided := strings.TrimSpace(strings.TrimPrefix(hdr, "Bearer "))
 	if provided == "" {
-		return "", false
+		return "", false, false
+	}
+
+	matchedTok := ""
+	for _, tok := range g.adminTokens {
+		if subtle.ConstantTimeCompare([]byte(provided), []byte(tok)) == 1 {
+			isAdmin = true
+			matchedTok = tok
+			break
+		}
 	}
 	for _, tok := range g.tokens {
 		if subtle.ConstantTimeCompare([]byte(provided), []byte(tok)) == 1 {
-			return ComputeOwnerID(tok), true
+			matchedTok = tok
+			ok = true
+			break
 		}
 	}
-	return "", false
+	if !ok && isAdmin {
+		ok = true
+	}
+	if !ok {
+		return "", false, false
+	}
+	return ComputeOwnerID(matchedTok), isAdmin, true
 }
 
-// Middleware enforces Host check (anti-DNS rebinding), Origin allowlist + CORS, trace propagation, and Bearer auth
-// (except on /v1/health/live and /v1/jobs/{id}/stream with a valid one-time ?ticket=).
+// Middleware enforces Host check (anti-DNS rebinding), Origin allowlist + CORS, trace propagation,
+// Bearer/admin auth, and per-owner rate limiting.
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		tc := resolveTraceContext(r)
@@ -264,8 +315,16 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 			return
 		}
 
-		if ownerID, ok := g.AuthenticateBearer(r); ok {
-			next.ServeHTTP(w, r.WithContext(WithOwnerID(r.Context(), ownerID)))
+		if ownerID, isAdmin, ok := g.authenticateBearerWithRole(r); ok {
+			// Skip HTTP-level rate charge on /v1/extract/batch so batch handler can charge accurately per file.
+			if g.limiter != nil && r.URL.Path != "/v1/extract/batch" && r.URL.Path != "/v1/health" && r.URL.Path != "/v1/metrics" {
+				if allowed, retrySec := g.limiter.AllowN(ownerID, 1); !allowed {
+					writeRateLimited(w, retrySec)
+					return
+				}
+			}
+			ctx := WithOwnerID(WithAdmin(r.Context(), isAdmin), ownerID)
+			next.ServeHTTP(w, r.WithContext(ctx))
 			return
 		}
 
@@ -284,4 +343,28 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 		w.Header().Set("WWW-Authenticate", `Bearer realm="doc-puzzle"`)
 		http.Error(w, "Autenticazione Bearer richiesta", http.StatusUnauthorized)
 	})
+}
+
+func writeRateLimited(w http.ResponseWriter, retryAfterSec int) {
+	if retryAfterSec < 1 {
+		retryAfterSec = 1
+	}
+	w.Header().Set("Retry-After", itoa(retryAfterSec))
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(http.StatusTooManyRequests)
+	_, _ = w.Write([]byte(`{"error_code":"RATE_LIMITED","error_message":"Limite di richieste per token superato","retryable":true}` + "\n"))
+}
+
+func itoa(n int) string {
+	if n == 0 {
+		return "0"
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + (n % 10))
+		n /= 10
+	}
+	return string(buf[i:])
 }

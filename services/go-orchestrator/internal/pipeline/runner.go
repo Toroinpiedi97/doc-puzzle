@@ -479,6 +479,7 @@ func (r *Runner) runBlockOnSlot(
 			}
 		}
 
+		worker.BeginInFlight()
 		callCtx, cancel := context.WithTimeout(r.withInternalAuth(ctx), blockTimeout)
 		resp, rpcErr := worker.Client.Extract(callCtx, &pb.ExtractRequest{
 			JobId:            in.JobID,
@@ -488,6 +489,7 @@ func (r *Runner) runBlockOnSlot(
 			Hints:            in.Hints,
 		})
 		cancel()
+		worker.EndInFlight(rpcErr == nil)
 
 		if rpcErr == nil {
 			if resp.Error != nil {

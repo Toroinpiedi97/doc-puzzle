@@ -23,6 +23,7 @@ import (
 	"doc-puzzle/internal/pipeline"
 	"doc-puzzle/internal/registry"
 	"doc-puzzle/internal/staging"
+	"doc-puzzle/internal/supervisor"
 )
 
 type mockIngest struct {
@@ -503,5 +504,155 @@ func TestGatewayAsyncJobPreservesTraceMetadataInGRPC(t *testing.T) {
 		}
 	case <-time.After(2 * time.Second):
 		t.Fatal("timed out waiting for async traceparent gRPC metadata")
+	}
+}
+
+type fakeReloader struct {
+	called bool
+}
+
+func (f *fakeReloader) ReloadBlocks(_ context.Context) (supervisor.ReloadReport, error) {
+	f.called = true
+	return supervisor.ReloadReport{Added: []string{"extra_v1"}, Updated: []string{}, Removed: []string{}}, nil
+}
+
+func TestGatewayAdminReloadScope(t *testing.T) {
+	stg, _ := staging.Init(t.TempDir())
+	reg := registry.New()
+	cfg := config.Default()
+	cfg.Mode = config.ModeDaemon
+	cfg.AuthTokens = []string{"app-tok"}
+	cfg.AdminTokens = []string{"adm-tok"}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runner := pipeline.NewRunner(cfg, reg, nil, stg.Dir(), logger)
+	guard := auth.NewGuardWithSecurity(cfg.AuthTokens, cfg.AdminTokens, cfg.AllowedHosts, cfg.AllowedOrigins, nil)
+	rel := &fakeReloader{}
+	srv := NewServerWithReloader(cfg, reg, runner, stg, guard, rel, logger)
+	defer srv.Close()
+	h := srv.Routes()
+
+	// App token cannot trigger reload (403 ADMIN_REQUIRED)
+	reqApp := httptest.NewRequest(http.MethodPost, "/v1/admin/reload", nil)
+	reqApp.Host = "127.0.0.1"
+	reqApp.Header.Set("Authorization", "Bearer app-tok")
+	recApp := httptest.NewRecorder()
+	h.ServeHTTP(recApp, reqApp)
+	if recApp.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin token, got %d", recApp.Code)
+	}
+
+	// Admin token succeeds
+	reqAdm := httptest.NewRequest(http.MethodPost, "/v1/admin/reload", nil)
+	reqAdm.Host = "127.0.0.1"
+	reqAdm.Header.Set("Authorization", "Bearer adm-tok")
+	recAdm := httptest.NewRecorder()
+	h.ServeHTTP(recAdm, reqAdm)
+	if recAdm.Code != http.StatusOK || !rel.called {
+		t.Fatalf("expected 200 and reloader called, got %d body=%s", recAdm.Code, recAdm.Body.String())
+	}
+}
+
+func TestGatewayBatchPerPartOversizeIsolationAndMaxFiles(t *testing.T) {
+	stg, _ := staging.Init(t.TempDir())
+	reg := registry.New()
+	reg.SetIngest(&mockIngest{mime: "image/png"}, nil, 1)
+	reg.UpsertBlock(registry.BlockDescriptor{Name: "swiss_qr_v1", SupportedMimes: []string{"image/png"}, MaxConcurrency: 2}, &mockBlock{}, nil, 2)
+
+	cfg := config.Default()
+	cfg.AuthTokens = []string{"tok-a"}
+	cfg.MaxUploadBytes = 100 // small limit so middle file triggers oversize while valid files pass
+	cfg.MaxBatchSize = 5
+	cfg.MaxBatchBytes = 1000
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runner := pipeline.NewRunner(cfg, reg, nil, stg.Dir(), logger)
+	guard := auth.NewGuard(cfg.AuthTokens, cfg.AllowedHosts, cfg.AllowedOrigins)
+	srv := NewServer(cfg, reg, runner, stg, guard, logger)
+	defer srv.Close()
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	_ = mw.WriteField("block_name", "swiss_qr_v1")
+	f1, _ := mw.CreateFormFile("files", "ok1.png")
+	_, _ = f1.Write([]byte("small-ok-1"))
+	fBig, _ := mw.CreateFormFile("files", "too_big.png")
+	_, _ = fBig.Write(bytes.Repeat([]byte("X"), 150)) // > MaxUploadBytes(100) but <= drainCap(200)
+	f2, _ := mw.CreateFormFile("files", "ok2.png")
+	_, _ = f2.Write([]byte("small-ok-2"))
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/v1/extract/batch", &buf)
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Authorization", "Bearer tok-a")
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	rec := httptest.NewRecorder()
+	srv.Routes().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 SSE batch with per-part isolation, got %d: %s", rec.Code, rec.Body.String())
+	}
+	bodyStr := rec.Body.String()
+	if !strings.Contains(bodyStr, `"PAYLOAD_TOO_LARGE"`) || !strings.Contains(bodyStr, `"succeeded":2,"failed":1`) {
+		t.Fatalf("expected 2 succeeded and 1 isolated PAYLOAD_TOO_LARGE failure, got:\n%s", bodyStr)
+	}
+}
+
+func TestGatewayOwnerInFlightQuotaProtectsOtherToken(t *testing.T) {
+	stg, _ := staging.Init(t.TempDir())
+	reg := registry.New()
+	reg.SetIngest(&mockIngest{mime: "image/png"}, nil, 1)
+	reg.UpsertBlock(registry.BlockDescriptor{Name: "swiss_qr_v1", SupportedMimes: []string{"image/png"}, MaxConcurrency: 4}, &mockBlock{delay: 180 * time.Millisecond}, nil, 2)
+
+	cfg := config.Default()
+	cfg.Mode = config.ModeDaemon
+	cfg.AuthTokens = []string{"tok-a", "tok-b"}
+	cfg.MaxInFlightPerOwner = 1
+	cfg.MaxQueueDepth = 8
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runner := pipeline.NewRunner(cfg, reg, nil, stg.Dir(), logger)
+	lim := auth.NewOwnerLimiter(0, 0, cfg.MaxInFlightPerOwner)
+	guard := auth.NewGuardWithSecurity(cfg.AuthTokens, nil, cfg.AllowedHosts, cfg.AllowedOrigins, lim)
+	srv := NewServer(cfg, reg, runner, stg, guard, logger)
+	defer srv.Close()
+	h := srv.Routes()
+
+	doneA1 := make(chan int, 1)
+	go func() {
+		b, ct := buildMultipartBody(t, "swiss_qr_v1", []byte("a1"))
+		r := httptest.NewRequest(http.MethodPost, "/v1/extract", &b)
+		r.Host = "127.0.0.1"
+		r.Header.Set("Authorization", "Bearer tok-a")
+		r.Header.Set("Content-Type", ct)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		doneA1 <- rec.Code
+	}()
+
+	time.Sleep(35 * time.Millisecond)
+
+	// tok-a 2nd concurrent job -> 429 OWNER_CONCURRENCY_LIMIT
+	bA2, ctA2 := buildMultipartBody(t, "swiss_qr_v1", []byte("a2"))
+	rA2 := httptest.NewRequest(http.MethodPost, "/v1/extract", &bA2)
+	rA2.Host = "127.0.0.1"
+	rA2.Header.Set("Authorization", "Bearer tok-a")
+	rA2.Header.Set("Content-Type", ctA2)
+	recA2 := httptest.NewRecorder()
+	h.ServeHTTP(recA2, rA2)
+	if recA2.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected 429 for tok-a exceeding inflight quota, got %d: %s", recA2.Code, recA2.Body.String())
+	}
+
+	// tok-b succeeds cleanly without 503
+	bB, ctB := buildMultipartBody(t, "swiss_qr_v1", []byte("b1"))
+	rB := httptest.NewRequest(http.MethodPost, "/v1/extract", &bB)
+	rB.Host = "127.0.0.1"
+	rB.Header.Set("Authorization", "Bearer tok-b")
+	rB.Header.Set("Content-Type", ctB)
+	recB := httptest.NewRecorder()
+	h.ServeHTTP(recB, rB)
+	if recB.Code != http.StatusOK {
+		t.Fatalf("expected 200 for tok-b protected by per-owner quota, got %d: %s", recB.Code, recB.Body.String())
+	}
+	if codeA1 := <-doneA1; codeA1 != http.StatusOK {
+		t.Fatalf("expected 200 for tok-a1, got %d", codeA1)
 	}
 }

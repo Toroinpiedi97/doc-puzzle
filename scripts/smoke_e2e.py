@@ -187,6 +187,11 @@ def main() -> int:
             blocks = json.loads(body)["blocks"]
             assert any(b["name"] == "swiss_qr_v1" for b in blocks), blocks
 
+            st, rel_body = http_req(f"{base_url}/v1/admin/reload", method="POST", headers=auth_hdr)
+            assert st == 200, (st, rel_body)
+            rel_rep = json.loads(rel_body)
+            assert rel_rep.get("errors") is None, rel_rep
+
             # 3. Security checks: 401 without Bearer, 403 disallowed Origin, 403 spoofed Host
             st, _ = http_req(f"{base_url}/v1/blocks")
             assert st == 401, f"Expected 401, got {st}"

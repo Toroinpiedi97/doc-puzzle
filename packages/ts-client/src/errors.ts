@@ -12,6 +12,8 @@ export type DocPuzzleErrorCode =
   | "ABORTED"
   | "PIPELINE_FAILED"
   | "DOCUMENT_QUARANTINED"
+  | "RATE_LIMITED"
+  | "OWNER_CONCURRENCY_LIMIT"
   | (string & {});
 
 export class DocPuzzleError extends Error {
@@ -19,6 +21,7 @@ export class DocPuzzleError extends Error {
   public readonly retryable: boolean;
   public readonly httpStatus?: number;
   public readonly jobId?: string;
+  public readonly requestId?: string;
 
   constructor(params: {
     code: DocPuzzleErrorCode;
@@ -26,6 +29,7 @@ export class DocPuzzleError extends Error {
     retryable: boolean;
     httpStatus?: number;
     jobId?: string;
+    requestId?: string;
     cause?: unknown;
   }) {
     super(params.message, { cause: params.cause });
@@ -34,6 +38,7 @@ export class DocPuzzleError extends Error {
     this.retryable = params.retryable;
     this.httpStatus = params.httpStatus;
     this.jobId = params.jobId;
+    this.requestId = params.requestId;
   }
 }
 

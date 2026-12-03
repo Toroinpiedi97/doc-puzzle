@@ -3,15 +3,19 @@ package supervisor
 import (
 	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -48,11 +52,19 @@ type BlockManifest struct {
 }
 
 type blockSpec struct {
-	dirName  string
-	manifest BlockManifest
-	replicas int
-	lazy     bool
-	idleTTL  time.Duration
+	dirName     string
+	manifest    BlockManifest
+	replicas    int
+	lazy        bool
+	idleTTL     time.Duration
+	fingerprint string
+}
+
+type ReloadReport struct {
+	Added   []string          `json:"added"`
+	Updated []string          `json:"updated"`
+	Removed []string          `json:"removed"`
+	Errors  map[string]string `json:"errors,omitempty"`
 }
 
 type readyHandshake struct {
@@ -75,6 +87,7 @@ type managedProcess struct {
 	stdinPipe io.WriteCloser
 	conn      *grpc.ClientConn
 	udsPath   string
+	workerPID int
 	epoch     uint64
 	startedAt time.Time
 	stopCh    chan struct{}
@@ -88,25 +101,27 @@ type backoffState struct {
 }
 
 type Manager struct {
-	cfg        config.Config
-	reg        *registry.Registry
-	metrics    *metrics.Collector
-	logger     *slog.Logger
-	jobObj     *jobHandle
-	mu         sync.Mutex
-	ingest     *managedProcess
-	blocks     map[string]*managedProcess
-	specs      map[string]blockSpec
-	restartMus map[string]*sync.Mutex
-	backoffs   map[string]*backoffState
-	wakeSF     singleflight.Group
-	stagingDir string
-	ipcDir     string
-	sockSeq    atomic.Uint64
-	shutting   bool
-	parentCtx  context.Context
-	reaperStop chan struct{}
-	reaperOnce sync.Once
+	cfg               config.Config
+	reg               *registry.Registry
+	metrics           *metrics.Collector
+	logger            *slog.Logger
+	jobObj            *jobHandle
+	mu                sync.Mutex
+	reloadMu          sync.Mutex
+	ingest            *managedProcess
+	blocks            map[string]*managedProcess
+	specs             map[string]blockSpec
+	restartMus        map[string]*sync.Mutex
+	backoffs          map[string]*backoffState
+	healthConsecFails map[string]int
+	wakeSF            singleflight.Group
+	stagingDir        string
+	ipcDir            string
+	sockSeq           atomic.Uint64
+	shutting          bool
+	parentCtx         context.Context
+	reaperStop        chan struct{}
+	reaperOnce        sync.Once
 }
 
 func NewManager(cfg config.Config, reg *registry.Registry, logger *slog.Logger) (*Manager, error) {
@@ -119,16 +134,17 @@ func NewManagerWithMetrics(cfg config.Config, reg *registry.Registry, mc *metric
 		return nil, fmt.Errorf("inizializzazione job object: %w", err)
 	}
 	return &Manager{
-		cfg:        cfg,
-		reg:        reg,
-		metrics:    mc,
-		logger:     logger,
-		jobObj:     jh,
-		blocks:     make(map[string]*managedProcess),
-		specs:      make(map[string]blockSpec),
-		restartMus: make(map[string]*sync.Mutex),
-		backoffs:   make(map[string]*backoffState),
-		reaperStop: make(chan struct{}),
+		cfg:               cfg,
+		reg:               reg,
+		metrics:           mc,
+		logger:            logger,
+		jobObj:            jh,
+		blocks:            make(map[string]*managedProcess),
+		specs:             make(map[string]blockSpec),
+		restartMus:        make(map[string]*sync.Mutex),
+		backoffs:          make(map[string]*backoffState),
+		healthConsecFails: make(map[string]int),
+		reaperStop:        make(chan struct{}),
 	}, nil
 }
 
@@ -328,12 +344,17 @@ func (m *Manager) StartAll(ctx context.Context, stagingDir string) error {
 		}
 
 		replicas := resolveReplicaCount(cfg.Replicas, m.cfg.BlockReplicasOverride)
+		fp, fpErr := computeBlockFingerprint(blockDir)
+		if fpErr != nil {
+			m.logger.Warn("calcolo fingerprint blocco fallito", "dir", dirName, "err", fpErr)
+		}
 		spec := blockSpec{
-			dirName:  dirName,
-			manifest: cfg,
-			replicas: replicas,
-			lazy:     isLazy,
-			idleTTL:  idleTTL,
+			dirName:     dirName,
+			manifest:    cfg,
+			replicas:    replicas,
+			lazy:        isLazy,
+			idleTTL:     idleTTL,
+			fingerprint: fp,
 		}
 		m.mu.Lock()
 		m.specs[cfg.Name] = spec
@@ -401,8 +422,48 @@ func (m *Manager) StartAll(ctx context.Context, stagingDir string) error {
 	if hasLazyWithTTL {
 		go m.idleReaperLoop()
 	}
+	if m.cfg.HealthCheckInterval > 0 || m.cfg.WorkerMaxJobs > 0 || m.cfg.WorkerMaxRSSMB > 0 {
+		go m.healthAndRecycleLoop()
+	}
 
 	return nil
+}
+
+func computeBlockFingerprint(blockDir string) (string, error) {
+	var files []string
+	err := filepath.WalkDir(blockDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		name := d.Name()
+		if d.IsDir() {
+			if name == "__pycache__" || name == ".venv" || name == ".pytest_cache" || name == ".mypy_cache" || name == ".ruff_cache" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if name == "block.toml" || strings.HasSuffix(name, ".py") || name == "schema.json" {
+			files = append(files, path)
+		}
+		return nil
+	})
+	if err != nil {
+		return "", err
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	for _, f := range files {
+		rel, _ := filepath.Rel(blockDir, f)
+		_, _ = h.Write([]byte(rel))
+		_, _ = h.Write([]byte{0})
+		data, rErr := os.ReadFile(f)
+		if rErr != nil {
+			return "", rErr
+		}
+		_, _ = h.Write(data)
+		_, _ = h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 // EnsureBlockAwake wakes a SLEEPING lazy block on demand (coalesced via singleflight).
@@ -550,7 +611,8 @@ func (m *Manager) startIngest(ctx context.Context, stagingDir string) error {
 	}
 
 	proc.conn = conn
-	proc.epoch = m.reg.SetIngestEndpoint(pb.NewIngestServiceClient(conn), conn, handshake.Port, endpoint)
+	proc.workerPID = handshake.PID
+	proc.epoch = m.reg.SetIngestDetails(pb.NewIngestServiceClient(conn), conn, handshake.Port, endpoint, handshake.PID)
 
 	m.mu.Lock()
 	old := m.ingest
@@ -607,6 +669,7 @@ func (m *Manager) startBlockReplica(ctx context.Context, dirName string, manifes
 	proc.replicaID = replicaID
 	proc.dirName = dirName
 	proc.manifest = manifest
+	proc.workerPID = handshake.PID
 
 	endpoint := resolveHandshakeEndpoint(handshake)
 	conn, err := m.dialGRPC(endpoint)
@@ -650,7 +713,17 @@ func (m *Manager) startBlockReplica(ctx context.Context, dirName string, manifes
 		OutputJSONSchema: json.RawMessage(descResp.OutputJsonSchema),
 	}
 
-	_, nextEpoch := m.reg.UpsertReplicaEndpoint(descriptor, replicaID, client, conn, handshake.Port, endpoint)
+	var oldWorker *registry.ActiveWorker
+	if entry, ok := m.reg.Get(manifest.Name); ok {
+		for _, s := range entry.Slots() {
+			if s.ReplicaID == replicaID {
+				oldWorker = s.Active()
+				break
+			}
+		}
+	}
+
+	_, nextEpoch := m.reg.UpsertReplicaDetails(descriptor, replicaID, client, conn, handshake.Port, endpoint, handshake.PID)
 	proc.conn = conn
 	proc.epoch = nextEpoch
 
@@ -659,7 +732,7 @@ func (m *Manager) startBlockReplica(ctx context.Context, dirName string, manifes
 	m.blocks[key] = proc
 	m.mu.Unlock()
 	if old != nil {
-		m.stopProcess(old)
+		go m.drainAndStopProcess(old, oldWorker)
 	}
 
 	go m.watchProcessExit(proc, func() {
@@ -679,6 +752,27 @@ func (m *Manager) startBlockReplica(ctx context.Context, dirName string, manifes
 		"needs_text", descResp.NeedsText,
 	)
 	return nil
+}
+
+func (m *Manager) drainAndStopProcess(old *managedProcess, oldWorker *registry.ActiveWorker) {
+	if old == nil {
+		return
+	}
+	// Mark stopCh immediately so watchProcessExit ignores exit during drain.
+	old.stopOnce.Do(func() {
+		close(old.stopCh)
+	})
+	if oldWorker != nil && oldWorker.InFlight() > 0 {
+		maxDrain := m.cfg.BlockTimeout + 5*time.Second
+		if maxDrain <= 5*time.Second {
+			maxDrain = 50 * time.Second
+		}
+		deadline := time.Now().Add(maxDrain)
+		for oldWorker.InFlight() > 0 && time.Now().Before(deadline) {
+			time.Sleep(25 * time.Millisecond)
+		}
+	}
+	m.stopProcess(old)
 }
 
 func resolveHandshakeEndpoint(hs readyHandshake) string {
@@ -724,6 +818,359 @@ func (m *Manager) RestartBlockReplica(ctx context.Context, name string, replicaI
 	m.reg.SetReplicaHealthy(name, replicaID, false)
 	m.stopProcess(proc)
 	return m.startBlockReplica(ctx, dirName, manifest, replicaID, stagingDir)
+}
+
+// RecycleReplicaStartBeforeStop starts a fresh replacement worker before draining and stopping the old one,
+// enabling zero-downtime memory/job recycling even under continuous load or with replicas=1.
+func (m *Manager) RecycleReplicaStartBeforeStop(ctx context.Context, name string, replicaID int, expectedEpoch uint64) error {
+	key := replicaKey(name, replicaID)
+	rmu := m.serviceRestartMu(key)
+	rmu.Lock()
+	defer rmu.Unlock()
+
+	m.mu.Lock()
+	if m.shutting {
+		m.mu.Unlock()
+		return errors.New("supervisor in shutdown")
+	}
+	proc, ok := m.blocks[key]
+	stagingDir := m.stagingDir
+	if !ok || proc.epoch != expectedEpoch {
+		m.mu.Unlock()
+		return nil
+	}
+	dirName := proc.dirName
+	manifest := proc.manifest
+	m.mu.Unlock()
+
+	if err := m.startBlockReplica(ctx, dirName, manifest, replicaID, stagingDir); err != nil {
+		return err
+	}
+	if m.metrics != nil {
+		m.metrics.WorkerRestarts.Add(1)
+	}
+	m.logger.Info("rolling recycle worker completato (start-before-stop)", "name", name, "replica", replicaID, "old_epoch", expectedEpoch)
+	return nil
+}
+
+func (m *Manager) healthAndRecycleLoop() {
+	interval := m.cfg.HealthCheckInterval
+	if interval <= 0 {
+		interval = 30 * time.Second
+	}
+	ticker := time.NewTicker(interval)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-m.reaperStop:
+			return
+		case <-ticker.C:
+			m.runHealthAndRecycleCycle()
+		}
+	}
+}
+
+func (m *Manager) runHealthAndRecycleCycle() {
+	m.mu.Lock()
+	if m.shutting || m.parentCtx == nil || m.parentCtx.Err() != nil {
+		m.mu.Unlock()
+		return
+	}
+	parentCtx := m.parentCtx
+	stagingDir := m.stagingDir
+	ingestProc := m.ingest
+	m.mu.Unlock()
+
+	// 1. Active probe on rust-ingest
+	if ingestProc != nil && m.cfg.ExternalIngestAddr == "" {
+		ing := m.reg.Ingest()
+		if ing != nil && ing.Conn != nil {
+			hc := healthpb.NewHealthClient(ing.Conn)
+			cCtx, cancel := context.WithTimeout(m.withInternalAuth(parentCtx), 2*time.Second)
+			resp, err := hc.Check(cCtx, &healthpb.HealthCheckRequest{Service: ""})
+			cancel()
+			if err != nil || resp.Status != healthpb.HealthCheckResponse_SERVING {
+				m.mu.Lock()
+				m.healthConsecFails["rust-ingest"]++
+				fails := m.healthConsecFails["rust-ingest"]
+				m.mu.Unlock()
+				if fails >= 2 {
+					m.mu.Lock()
+					m.healthConsecFails["rust-ingest"] = 0
+					m.mu.Unlock()
+					_ = m.RestartIngest(parentCtx, ing.Epoch, stagingDir)
+				}
+			} else {
+				m.mu.Lock()
+				m.healthConsecFails["rust-ingest"] = 0
+				m.mu.Unlock()
+			}
+		}
+	}
+
+	// 2. Non-blocking health probe (skipped while InFlight>0) & start-before-stop recycling per block
+	for _, desc := range m.reg.List() {
+		entry, ok := m.reg.Get(desc.Name)
+		if !ok || entry.IsSleeping() {
+			continue
+		}
+		recycledThisBlock := false
+		for _, slot := range entry.Slots() {
+			w := slot.Active()
+			if w == nil || w.Conn == nil {
+				continue
+			}
+			key := replicaKey(desc.Name, slot.ReplicaID)
+
+			// Check recycling triggers FIRST (works even under continuous load via start-before-stop).
+			if !recycledThisBlock {
+				needRecycle := false
+				reason := ""
+				if m.cfg.WorkerMaxJobs > 0 && w.JobsCompleted() >= m.cfg.WorkerMaxJobs {
+					needRecycle = true
+					reason = "max_jobs"
+				} else if m.cfg.WorkerMaxRSSMB > 0 && w.WorkerPID > 0 {
+					if rss := readProcessRSSMB(w.WorkerPID); rss > m.cfg.WorkerMaxRSSMB {
+						needRecycle = true
+						reason = fmt.Sprintf("max_rss_%dMB", rss)
+					}
+				}
+				if needRecycle {
+					recycledThisBlock = true
+					m.logger.Info("avvio rolling recycle worker", "key", key, "reason", reason, "jobs", w.JobsCompleted())
+					if err := m.RecycleReplicaStartBeforeStop(parentCtx, desc.Name, slot.ReplicaID, w.Epoch); err != nil {
+						m.logger.Warn("rolling recycle worker fallito", "key", key, "err", err)
+					}
+					continue
+				}
+			}
+
+			// Skip active health probe when replica has in-flight Extract RPCs (already protected by BlockTimeout).
+			if w.InFlight() > 0 {
+				m.mu.Lock()
+				m.healthConsecFails[key] = 0
+				m.mu.Unlock()
+				continue
+			}
+
+			hc := healthpb.NewHealthClient(w.Conn)
+			cCtx, cancel := context.WithTimeout(m.withInternalAuth(parentCtx), 2*time.Second)
+			resp, err := hc.Check(cCtx, &healthpb.HealthCheckRequest{Service: ""})
+			cancel()
+			if err != nil || resp.Status != healthpb.HealthCheckResponse_SERVING {
+				m.mu.Lock()
+				m.healthConsecFails[key]++
+				fails := m.healthConsecFails[key]
+				m.mu.Unlock()
+				if fails >= 2 {
+					m.mu.Lock()
+					m.healthConsecFails[key] = 0
+					m.mu.Unlock()
+					_ = m.RestartBlockReplica(parentCtx, desc.Name, slot.ReplicaID, w.Epoch)
+				}
+			} else {
+				m.mu.Lock()
+				m.healthConsecFails[key] = 0
+				m.mu.Unlock()
+			}
+		}
+	}
+}
+
+// ReloadBlocks rescans blocks/ and hot-reloads added, code-modified (via SHA-256 fingerprint),
+// or removed blocks with start-before-swap safety and active-request draining.
+func (m *Manager) ReloadBlocks(ctx context.Context) (ReloadReport, error) {
+	m.reloadMu.Lock()
+	defer m.reloadMu.Unlock()
+
+	report := ReloadReport{
+		Added:   []string{},
+		Updated: []string{},
+		Removed: []string{},
+		Errors:  make(map[string]string),
+	}
+
+	m.mu.Lock()
+	if m.shutting {
+		m.mu.Unlock()
+		return report, errors.New("supervisor in shutdown")
+	}
+	stagingDir := m.stagingDir
+	oldSpecs := make(map[string]blockSpec, len(m.specs))
+	for k, v := range m.specs {
+		oldSpecs[k] = v
+	}
+	m.mu.Unlock()
+
+	matches, err := filepath.Glob(filepath.Join(m.cfg.BlocksDir, "*", "block.toml"))
+	if err != nil {
+		return report, err
+	}
+
+	newSpecs := make(map[string]blockSpec)
+	for _, manifestPath := range matches {
+		blockDir := filepath.Dir(manifestPath)
+		dirName := filepath.Base(blockDir)
+		if strings.HasPrefix(dirName, "_") {
+			continue
+		}
+		var cfg BlockManifest
+		if _, decErr := toml.DecodeFile(manifestPath, &cfg); decErr != nil {
+			report.Errors[dirName] = decErr.Error()
+			continue
+		}
+		if cfg.Name == "" || cfg.Entrypoint == "" {
+			report.Errors[dirName] = "name/entrypoint mancanti"
+			continue
+		}
+		if cfg.MaxConcurrency <= 0 {
+			cfg.MaxConcurrency = 1
+		}
+		isLazy := strings.EqualFold(strings.TrimSpace(cfg.Startup), "lazy")
+		var idleTTL time.Duration
+		if cfg.IdleTTL != "" {
+			if d, pErr := time.ParseDuration(strings.TrimSpace(cfg.IdleTTL)); pErr == nil {
+				idleTTL = d
+			}
+		}
+		fp, _ := computeBlockFingerprint(blockDir)
+		newSpecs[cfg.Name] = blockSpec{
+			dirName:     dirName,
+			manifest:    cfg,
+			replicas:    resolveReplicaCount(cfg.Replicas, m.cfg.BlockReplicasOverride),
+			lazy:        isLazy,
+			idleTTL:     idleTTL,
+			fingerprint: fp,
+		}
+	}
+
+	// 1. Removed blocks
+	for oldName, oldSpec := range oldSpecs {
+		if _, stillThere := newSpecs[oldName]; stillThere {
+			continue
+		}
+		entry := m.reg.RemoveBlock(oldName)
+		var workers []*registry.ActiveWorker
+		if entry != nil {
+			for _, s := range entry.Slots() {
+				workers = append(workers, s.Active())
+			}
+		}
+		m.mu.Lock()
+		delete(m.specs, oldName)
+		var procs []*managedProcess
+		for rid := 0; rid < oldSpec.replicas+4; rid++ {
+			k := replicaKey(oldName, rid)
+			if p, ok := m.blocks[k]; ok {
+				procs = append(procs, p)
+				delete(m.blocks, k)
+			}
+		}
+		m.mu.Unlock()
+		for i, p := range procs {
+			var w *registry.ActiveWorker
+			if i < len(workers) {
+				w = workers[i]
+			}
+			go m.drainAndStopProcess(p, w)
+		}
+		report.Removed = append(report.Removed, oldName)
+	}
+
+	// 2. Added or updated blocks (start-before-swap so broken code keeps the old worker running!)
+	for name, spec := range newSpecs {
+		oldSpec, existed := oldSpecs[name]
+		changed := !existed ||
+			oldSpec.fingerprint != spec.fingerprint ||
+			oldSpec.replicas != spec.replicas ||
+			oldSpec.lazy != spec.lazy ||
+			oldSpec.idleTTL != spec.idleTTL ||
+			oldSpec.manifest.MaxConcurrency != spec.manifest.MaxConcurrency
+		if !changed {
+			continue
+		}
+
+		if spec.lazy {
+			// Stop old running processes if transitioning eager->lazy or code changed while lazy
+			m.mu.Lock()
+			m.specs[name] = spec
+			var oldProcs []*managedProcess
+			for rid := 0; rid < max(oldSpec.replicas, spec.replicas); rid++ {
+				k := replicaKey(name, rid)
+				if p, ok := m.blocks[k]; ok {
+					oldProcs = append(oldProcs, p)
+					delete(m.blocks, k)
+				}
+			}
+			m.mu.Unlock()
+			for _, p := range oldProcs {
+				go m.drainAndStopProcess(p, nil)
+			}
+
+			needsText := true
+			if spec.manifest.NeedsText != nil {
+				needsText = *spec.manifest.NeedsText
+			}
+			ver := spec.manifest.Version
+			if ver == "" {
+				ver = "1.0.0"
+			}
+			m.reg.RegisterLazyBlock(registry.BlockDescriptor{
+				Name:             spec.manifest.Name,
+				Version:          ver,
+				Description:      spec.manifest.Description,
+				SupportedMimes:   spec.manifest.Mimes,
+				MaxConcurrency:   spec.manifest.MaxConcurrency,
+				NeedsText:        needsText,
+				Startup:          "lazy",
+				OutputJSONSchema: m.loadStaticSchema(filepath.Join(m.cfg.BlocksDir, spec.dirName), spec.manifest),
+			})
+			if existed {
+				report.Updated = append(report.Updated, name)
+			} else {
+				report.Added = append(report.Added, name)
+			}
+			continue
+		}
+
+		var swapErr error
+		for rid := 0; rid < spec.replicas; rid++ {
+			if err := m.startBlockReplica(ctx, spec.dirName, spec.manifest, rid, stagingDir); err != nil {
+				swapErr = err
+				break
+			}
+		}
+		if swapErr != nil {
+			report.Errors[name] = swapErr.Error()
+			continue
+		}
+		m.mu.Lock()
+		m.specs[name] = spec
+		if existed && oldSpec.replicas > spec.replicas {
+			for rid := spec.replicas; rid < oldSpec.replicas; rid++ {
+				k := replicaKey(name, rid)
+				if p, ok := m.blocks[k]; ok {
+					delete(m.blocks, k)
+					go m.drainAndStopProcess(p, nil)
+				}
+			}
+		}
+		m.mu.Unlock()
+		if existed {
+			report.Updated = append(report.Updated, name)
+		} else {
+			report.Added = append(report.Added, name)
+		}
+	}
+
+	sort.Strings(report.Added)
+	sort.Strings(report.Updated)
+	sort.Strings(report.Removed)
+	if len(report.Errors) == 0 {
+		report.Errors = nil
+	}
+	return report, nil
 }
 
 func (m *Manager) RestartIngest(ctx context.Context, expectedEpoch uint64, stagingDir string) error {

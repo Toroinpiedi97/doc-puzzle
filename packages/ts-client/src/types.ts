@@ -114,9 +114,17 @@ export interface HealthResponse {
   blocks: Record<string, boolean>;
 }
 
+export interface ReloadReport {
+  added: string[];
+  updated: string[];
+  removed: string[];
+  errors?: Record<string, string>;
+}
+
 export type {
   BlockPayloadMap,
   KnownBlockName,
   PartyAddress,
+  SwicoS1BillingInfo,
   SwissQRBillSchema,
 } from "./generated/blocks";

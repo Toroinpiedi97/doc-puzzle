@@ -185,6 +185,16 @@ paths:
           description: Invalid request
         "413":
           description: File too large
+        "429":
+          description: Per-token rate limit or in-flight quota exceeded
+  /v1/admin/reload:
+    post:
+      summary: Hot-reload Python extraction blocks cleanly using code fingerprint + start-before-swap (admin token required)
+      responses:
+        "200":
+          description: ReloadReport listing added, updated, removed blocks and any errors
+        "403":
+          description: Admin endpoints disabled or admin token required
   /v1/jobs/{id}:
     get:
       summary: Poll latest snapshot for a job (owner-scoped)

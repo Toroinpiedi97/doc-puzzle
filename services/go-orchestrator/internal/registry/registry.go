@@ -15,11 +15,33 @@ import (
 )
 
 type ActiveWorker struct {
-	Client   pb.ExtractionBlockServiceClient
-	Conn     *grpc.ClientConn
-	Epoch    uint64
-	Port     int
-	Endpoint string
+	Client        pb.ExtractionBlockServiceClient
+	Conn          *grpc.ClientConn
+	Epoch         uint64
+	Port          int
+	Endpoint      string
+	WorkerPID     int
+	inFlight      atomic.Int64
+	jobsCompleted atomic.Int64
+}
+
+func (w *ActiveWorker) BeginInFlight() {
+	w.inFlight.Add(1)
+}
+
+func (w *ActiveWorker) EndInFlight(recordCompleted bool) {
+	w.inFlight.Add(-1)
+	if recordCompleted {
+		w.jobsCompleted.Add(1)
+	}
+}
+
+func (w *ActiveWorker) InFlight() int64 {
+	return w.inFlight.Load()
+}
+
+func (w *ActiveWorker) JobsCompleted() int64 {
+	return w.jobsCompleted.Load()
 }
 
 type WorkerSlot struct {
@@ -226,11 +248,12 @@ type Registry struct {
 }
 
 type ActiveIngest struct {
-	Client   pb.IngestServiceClient
-	Conn     *grpc.ClientConn
-	Epoch    uint64
-	Port     int
-	Endpoint string
+	Client    pb.IngestServiceClient
+	Conn      *grpc.ClientConn
+	Epoch     uint64
+	Port      int
+	Endpoint  string
+	WorkerPID int
 }
 
 func New() *Registry {
@@ -240,21 +263,26 @@ func New() *Registry {
 }
 
 func (r *Registry) SetIngest(client pb.IngestServiceClient, conn *grpc.ClientConn, port int) uint64 {
-	return r.SetIngestEndpoint(client, conn, port, "")
+	return r.SetIngestDetails(client, conn, port, "", 0)
 }
 
 func (r *Registry) SetIngestEndpoint(client pb.IngestServiceClient, conn *grpc.ClientConn, port int, endpoint string) uint64 {
+	return r.SetIngestDetails(client, conn, port, endpoint, 0)
+}
+
+func (r *Registry) SetIngestDetails(client pb.IngestServiceClient, conn *grpc.ClientConn, port int, endpoint string, workerPID int) uint64 {
 	prev := r.ingest.Load()
 	var nextEpoch uint64 = 1
 	if prev != nil {
 		nextEpoch = prev.Epoch + 1
 	}
 	r.ingest.Store(&ActiveIngest{
-		Client:   client,
-		Conn:     conn,
-		Epoch:    nextEpoch,
-		Port:     port,
-		Endpoint: endpoint,
+		Client:    client,
+		Conn:      conn,
+		Epoch:     nextEpoch,
+		Port:      port,
+		Endpoint:  endpoint,
+		WorkerPID: workerPID,
 	})
 	return nextEpoch
 }
@@ -306,16 +334,44 @@ func (r *Registry) MarkSleeping(name string) {
 	entry.sleeping.Store(true)
 }
 
+// RemoveBlock unregisters a block (used during hot-reload when a block directory is deleted).
+func (r *Registry) RemoveBlock(name string) *BlockEntry {
+	r.mu.Lock()
+	entry := r.blocks[name]
+	delete(r.blocks, name)
+	r.mu.Unlock()
+	if entry != nil {
+		entry.mu.Lock()
+		for _, s := range entry.slots {
+			s.healthy.Store(false)
+		}
+		entry.mu.Unlock()
+	}
+	return entry
+}
+
+func (e *BlockEntry) Slots() []*WorkerSlot {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	out := make([]*WorkerSlot, len(e.slots))
+	copy(out, e.slots)
+	return out
+}
+
 func (r *Registry) UpsertBlock(desc BlockDescriptor, client pb.ExtractionBlockServiceClient, conn *grpc.ClientConn, port int) *BlockEntry {
 	entry, _ := r.UpsertReplica(desc, 0, client, conn, port)
 	return entry
 }
 
 func (r *Registry) UpsertReplica(desc BlockDescriptor, replicaID int, client pb.ExtractionBlockServiceClient, conn *grpc.ClientConn, port int) (*BlockEntry, uint64) {
-	return r.UpsertReplicaEndpoint(desc, replicaID, client, conn, port, "")
+	return r.UpsertReplicaDetails(desc, replicaID, client, conn, port, "", 0)
 }
 
 func (r *Registry) UpsertReplicaEndpoint(desc BlockDescriptor, replicaID int, client pb.ExtractionBlockServiceClient, conn *grpc.ClientConn, port int, endpoint string) (*BlockEntry, uint64) {
+	return r.UpsertReplicaDetails(desc, replicaID, client, conn, port, endpoint, 0)
+}
+
+func (r *Registry) UpsertReplicaDetails(desc BlockDescriptor, replicaID int, client pb.ExtractionBlockServiceClient, conn *grpc.ClientConn, port int, endpoint string, workerPID int) (*BlockEntry, uint64) {
 	if desc.MaxConcurrency <= 0 {
 		desc.MaxConcurrency = 1
 	}
@@ -364,11 +420,12 @@ func (r *Registry) UpsertReplicaEndpoint(desc BlockDescriptor, replicaID int, cl
 		nextEpoch = prev.Epoch + 1
 	}
 	slot.active.Store(&ActiveWorker{
-		Client:   client,
-		Conn:     conn,
-		Epoch:    nextEpoch,
-		Port:     port,
-		Endpoint: endpoint,
+		Client:    client,
+		Conn:      conn,
+		Epoch:     nextEpoch,
+		Port:      port,
+		Endpoint:  endpoint,
+		WorkerPID: workerPID,
 	})
 	slot.healthy.Store(true)
 	entry.sleeping.Store(false)

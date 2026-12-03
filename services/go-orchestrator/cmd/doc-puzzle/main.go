@@ -64,9 +64,10 @@ func run() error {
 		return fmt.Errorf("bootstrap servizi: %w", err)
 	}
 
-	guard := auth.NewGuard(cfg.AuthTokens, cfg.AllowedHosts, cfg.AllowedOrigins)
+	limiter := auth.NewOwnerLimiter(cfg.RateLimitRPS, cfg.RateLimitBurst, cfg.MaxInFlightPerOwner)
+	guard := auth.NewGuardWithSecurity(cfg.AuthTokens, cfg.AdminTokens, cfg.AllowedHosts, cfg.AllowedOrigins, limiter)
 	runner := pipeline.NewRunnerWithMetrics(cfg, reg, sup, stg.Dir(), mc, logger)
-	gw := gateway.NewServer(cfg, reg, runner, stg, guard, logger)
+	gw := gateway.NewServerWithReloader(cfg, reg, runner, stg, guard, sup, logger)
 	defer gw.Close()
 
 	ln, err := net.Listen("tcp", cfg.ListenAddr)
