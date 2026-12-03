@@ -277,7 +277,9 @@ func (s *Server) handleCreateJob(w http.ResponseWriter, r *http.Request) {
 	noCache := isNoCache(r)
 
 	// Execution timeout starts inside Runner after acquiring concurrency slot; cancel is for DELETE /v1/jobs/{id}.
-	jobCtx, cancel := context.WithCancel(context.Background())
+	// Explicitly preserve TraceContext across async boundary.
+	asyncBaseCtx := auth.WithTraceContext(context.Background(), auth.TraceFromContext(r.Context()))
+	jobCtx, cancel := context.WithCancel(asyncBaseCtx)
 	s.broker.CreateJob(jobID, ownerID, cancel)
 	s.broker.Publish(JobEvent{JobID: jobID, Status: StatusQueued, BlockName: up.BlockName})
 

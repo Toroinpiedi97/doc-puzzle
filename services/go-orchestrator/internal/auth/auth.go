@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"net"
 	"net/http"
+	"regexp"
 	"strings"
 	"sync"
 	"time"
@@ -15,7 +16,21 @@ import (
 
 type ctxKey string
 
-const ownerIDKey ctxKey = "doc_puzzle_owner_id"
+const (
+	ownerIDKey ctxKey = "doc_puzzle_owner_id"
+	traceKey   ctxKey = "doc_puzzle_trace_ctx"
+)
+
+type TraceContext struct {
+	Traceparent string
+	TraceID     string
+	RequestID   string
+}
+
+var (
+	traceparentPattern = regexp.MustCompile(`^00-([0-9a-f]{32})-([0-9a-f]{16})-([0-9a-f]{2})$`)
+	requestIDPattern   = regexp.MustCompile(`^[A-Za-z0-9._-]{1,64}$`)
+)
 
 func OwnerIDFromContext(ctx context.Context) string {
 	if v, ok := ctx.Value(ownerIDKey).(string); ok {
@@ -26,6 +41,50 @@ func OwnerIDFromContext(ctx context.Context) string {
 
 func WithOwnerID(ctx context.Context, ownerID string) context.Context {
 	return context.WithValue(ctx, ownerIDKey, ownerID)
+}
+
+func TraceFromContext(ctx context.Context) TraceContext {
+	if v, ok := ctx.Value(traceKey).(TraceContext); ok {
+		return v
+	}
+	return TraceContext{}
+}
+
+func WithTraceContext(ctx context.Context, tc TraceContext) context.Context {
+	return context.WithValue(ctx, traceKey, tc)
+}
+
+func resolveTraceContext(r *http.Request) TraceContext {
+	rawTP := strings.TrimSpace(r.Header.Get("traceparent"))
+	var traceparent, traceID string
+	if m := traceparentPattern.FindStringSubmatch(rawTP); len(m) == 4 &&
+		strings.Trim(m[1], "0") != "" && strings.Trim(m[2], "0") != "" {
+		traceparent = rawTP
+		traceID = m[1]
+	} else {
+		var buf [24]byte
+		_, _ = rand.Read(buf[:])
+		if strings.Trim(hex.EncodeToString(buf[:16]), "0") == "" {
+			buf[0] = 1
+		}
+		if strings.Trim(hex.EncodeToString(buf[16:24]), "0") == "" {
+			buf[16] = 1
+		}
+		traceID = hex.EncodeToString(buf[:16])
+		spanID := hex.EncodeToString(buf[16:24])
+		traceparent = "00-" + traceID + "-" + spanID + "-01"
+	}
+
+	reqID := strings.TrimSpace(r.Header.Get("X-Request-Id"))
+	if !requestIDPattern.MatchString(reqID) {
+		reqID = traceID
+	}
+
+	return TraceContext{
+		Traceparent: traceparent,
+		TraceID:     traceID,
+		RequestID:   reqID,
+	}
 }
 
 func ComputeOwnerID(token string) string {
@@ -168,10 +227,15 @@ func (g *Guard) AuthenticateBearer(r *http.Request) (string, bool) {
 	return "", false
 }
 
-// Middleware enforces Host check (anti-DNS rebinding), Origin allowlist + CORS, and Bearer auth
+// Middleware enforces Host check (anti-DNS rebinding), Origin allowlist + CORS, trace propagation, and Bearer auth
 // (except on /v1/health/live and /v1/jobs/{id}/stream with a valid one-time ?ticket=).
 func (g *Guard) Middleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tc := resolveTraceContext(r)
+		w.Header().Set("traceparent", tc.Traceparent)
+		w.Header().Set("X-Request-Id", tc.RequestID)
+		r = r.WithContext(WithTraceContext(r.Context(), tc))
+
 		if !g.ValidateHost(r) {
 			http.Error(w, "Host non autorizzato", http.StatusForbidden)
 			return
@@ -186,7 +250,8 @@ func (g *Guard) Middleware(next http.Handler) http.Handler {
 			w.Header().Set("Access-Control-Allow-Origin", origin)
 			w.Header().Set("Vary", "Origin")
 			w.Header().Set("Access-Control-Allow-Methods", "GET, POST, DELETE, OPTIONS")
-			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, Last-Event-ID")
+			w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type, Idempotency-Key, Last-Event-ID, X-Request-Id, traceparent")
+			w.Header().Set("Access-Control-Expose-Headers", "X-Request-Id, traceparent, Server-Timing, Retry-After")
 		}
 
 		if r.Method == http.MethodOptions {

@@ -207,19 +207,31 @@ def main() -> int:
             )
             assert st == 415, f"Expected 415 for ZIP-as-PDF, got {st}: {err_body!r}"
 
-            # 5. Sync 1-shot POST /v1/extract on real Swiss QR PNG
+            # 5. Sync 1-shot POST /v1/extract on real Swiss QR PNG + W3C traceparent/X-Request-Id check
             ok_body, ok_ct = multipart_body("swiss_qr_v1", png_bytes, "bill.png")
-            st, res_bytes = http_req(
+            req_traceparent = "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+            req_id = "smoke-req-c1"
+            req = urllib.request.Request(
                 f"{base_url}/v1/extract",
-                method="POST",
-                headers={**auth_hdr, "Content-Type": ok_ct},
                 data=ok_body,
+                method="POST",
+                headers={
+                    **auth_hdr,
+                    "Content-Type": ok_ct,
+                    "traceparent": req_traceparent,
+                    "X-Request-Id": req_id,
+                },
             )
-            assert st == 200, (st, res_bytes)
-            res = json.loads(res_bytes)
+            with urllib.request.urlopen(req, timeout=20.0) as resp:
+                assert resp.status == 200
+                assert resp.headers.get("traceparent") == req_traceparent
+                assert resp.headers.get("X-Request-Id") == req_id
+                res = json.loads(resp.read())
             assert res["payload"]["iban"] == "CH4431999123000889012"
             assert res["payload"]["amount"] == "1949.75"
-            print("  -> Sync /v1/extract OK", flush=True)
+            assert res["confidence"] == 1.0, res
+            assert res["payload"]["decode_stage"] == "zxing_full", res["payload"]
+            print("  -> Sync /v1/extract + W3C traceparent/X-Request-Id OK", flush=True)
 
             # 6. Concurrent requests on max_concurrency=1 block (both must succeed)
             def do_sync() -> int:

@@ -52,6 +52,19 @@ impl IngestService for IngestServer {
             .await
             .map_err(|_| Status::unavailable("Servizio in chiusura"))?;
 
+        let traceparent = request
+            .metadata()
+            .get("traceparent")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().take(64).collect::<String>())
+            .unwrap_or_default();
+        let request_id = request
+            .metadata()
+            .get("x-request-id")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.chars().take(64).collect::<String>())
+            .unwrap_or_default();
+
         let req = request.into_inner();
         let staging_dir = self.canonical_staging_dir.clone();
         let defaults = InspectionLimits::default();
@@ -81,6 +94,8 @@ impl IngestService for IngestServer {
 
         let file_uri = req.file_uri.clone();
         let job_id = req.job_id.clone();
+        let err_req_id = request_id.clone();
+        let err_tp = traceparent.clone();
 
         let outcome = tokio::task::spawn_blocking(move || {
             let safe_path = resolve_staged_file(&file_uri, &staging_dir)?;
@@ -88,7 +103,13 @@ impl IngestService for IngestServer {
         })
         .await
         .map_err(|join_err| {
-            error!(job_id = %job_id, error = %join_err, "Worker panic in spawn_blocking");
+            error!(
+                job_id = %job_id,
+                request_id = %err_req_id,
+                traceparent = %err_tp,
+                error = %join_err,
+                "Worker panic in spawn_blocking"
+            );
             Status::internal("Errore interno thread di elaborazione")
         })?;
 
@@ -96,6 +117,8 @@ impl IngestService for IngestServer {
             Ok(res) => {
                 info!(
                     job_id = %req.job_id,
+                    request_id = %request_id,
+                    traceparent = %traceparent,
                     mime = %res.mime,
                     pages = res.page_count,
                     ocr = res.requires_ocr,
@@ -114,7 +137,13 @@ impl IngestService for IngestServer {
                 }))
             }
             Err(err) => {
-                warn!(job_id = %req.job_id, code = %err.code(), "Ingest rifiutato");
+                warn!(
+                    job_id = %req.job_id,
+                    request_id = %request_id,
+                    traceparent = %traceparent,
+                    code = %err.code(),
+                    "Ingest rifiutato"
+                );
                 let kind = map_error_kind(&err);
                 Ok(Response::new(InspectAndPrepareResponse {
                     error: Some(DomainError {

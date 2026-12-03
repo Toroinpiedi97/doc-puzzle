@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Generic, TypeVar
 from urllib.parse import unquote, urlparse
 from pathlib import Path
@@ -39,6 +39,9 @@ class BlockContext:
     pre_extracted_text: str
     hints: dict[str, str]
     is_active: Callable[[], bool]
+    time_remaining: Callable[[], float] = field(default=lambda: 45.0)
+    request_id: str = ""
+    traceparent: str = ""
 
 
 @dataclass(frozen=True)

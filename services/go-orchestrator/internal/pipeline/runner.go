@@ -11,6 +11,7 @@ import (
 	"google.golang.org/grpc/metadata"
 
 	pb "doc-puzzle/gen/puzzle/v1"
+	"doc-puzzle/internal/auth"
 	"doc-puzzle/internal/cache"
 	"doc-puzzle/internal/config"
 	"doc-puzzle/internal/metrics"
@@ -198,9 +199,10 @@ func (r *Runner) ExecuteWithQueueSlot(ctx context.Context, in JobInput, onStart 
 
 	// Fast-path 2: Singleflight coalescing for identical concurrent requests
 	if cacheKey != "" {
+		sfCtx := auth.WithTraceContext(context.Background(), auth.TraceFromContext(ctx))
 		resCh := r.sf.DoChan(cacheKey, func() (any, error) {
 			// Run detached from a single caller's cancel so one disconnect doesn't abort all coalesced callers.
-			return r.executeUncached(context.Background(), in, blockEntry, cacheKey, onStart)
+			return r.executeUncached(sfCtx, in, blockEntry, cacheKey, onStart)
 		})
 
 		select {
@@ -351,9 +353,12 @@ func (r *Runner) executeUncached(
 		})
 	}
 
+	tc := auth.TraceFromContext(ctx)
 	r.logger.Info(
 		"job completato",
 		"job_id", in.JobID,
+		"request_id", tc.RequestID,
+		"trace_id", tc.TraceID,
 		"sha256", inspectResp.Sha256,
 		"block", in.BlockName,
 		"replica", slot.ReplicaID,
@@ -553,10 +558,21 @@ func (r *Runner) runBlockOnSlot(
 }
 
 func (r *Runner) withInternalAuth(ctx context.Context) context.Context {
-	if r.cfg.InternalToken == "" {
+	pairs := make([]string, 0, 6)
+	if r.cfg.InternalToken != "" {
+		pairs = append(pairs, "x-puzzle-internal-token", r.cfg.InternalToken)
+	}
+	tc := auth.TraceFromContext(ctx)
+	if tc.Traceparent != "" {
+		pairs = append(pairs, "traceparent", tc.Traceparent)
+	}
+	if tc.RequestID != "" {
+		pairs = append(pairs, "x-request-id", tc.RequestID)
+	}
+	if len(pairs) == 0 {
 		return ctx
 	}
-	return metadata.AppendToOutgoingContext(ctx, "x-puzzle-internal-token", r.cfg.InternalToken)
+	return metadata.AppendToOutgoingContext(ctx, pairs...)
 }
 
 func (r *Runner) mapContextErr(stage string, err error) *PipelineError {

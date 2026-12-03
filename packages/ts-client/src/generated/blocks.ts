@@ -11,6 +11,18 @@ export interface PartyAddress {
   country: string;
 }
 
+export interface SwicoS1BillingInfo {
+  invoice_number?: string;
+  invoice_date?: string;
+  customer_ref?: string;
+  vat_number?: string;
+  vat_date?: string;
+  vat_details?: string;
+  vat_import_tax?: string;
+  payment_conditions?: string;
+  raw?: string;
+}
+
 export interface SwissQRBillSchema {
   iban: string;
   is_qr_iban: boolean;
@@ -21,6 +33,11 @@ export interface SwissQRBillSchema {
   reference_type: "QRR" | "SCOR" | "NON";
   reference?: string;
   unstructured_message?: string;
+  billing_info?: string;
+  swico_s1?: SwicoS1BillingInfo | null;
+  alternative_schemes?: Array<string>;
+  compliance_warnings?: Array<string>;
+  decode_stage?: string;
 }
 
 export interface BlockPayloadMap {

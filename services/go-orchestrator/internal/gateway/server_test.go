@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/metadata"
 
 	pb "doc-puzzle/gen/puzzle/v1"
 	"doc-puzzle/internal/auth"
@@ -430,5 +431,77 @@ func TestGatewayLocalFastPathSecurity(t *testing.T) {
 	hS.ServeHTTP(recOK, reqOK)
 	if recOK.Code != http.StatusOK {
 		t.Fatalf("expected 200 for allowed local file, got %d: %s", recOK.Code, recOK.Body.String())
+	}
+}
+
+type traceInspectIngest struct {
+	seenReqID chan string
+	seenTP    chan string
+}
+
+func (m *traceInspectIngest) InspectAndPrepare(ctx context.Context, _ *pb.InspectAndPrepareRequest, _ ...grpc.CallOption) (*pb.InspectAndPrepareResponse, error) {
+	if md, ok := metadata.FromOutgoingContext(ctx); ok {
+		if vals := md.Get("x-request-id"); len(vals) > 0 {
+			select {
+			case m.seenReqID <- vals[0]:
+			default:
+			}
+		}
+		if vals := md.Get("traceparent"); len(vals) > 0 {
+			select {
+			case m.seenTP <- vals[0]:
+			default:
+			}
+		}
+	}
+	return &pb.InspectAndPrepareResponse{Sha256: "trace-sha", DetectedMime: "image/png", PageCount: 1}, nil
+}
+
+func TestGatewayAsyncJobPreservesTraceMetadataInGRPC(t *testing.T) {
+	stg, _ := staging.Init(t.TempDir())
+	reg := registry.New()
+	ing := &traceInspectIngest{seenReqID: make(chan string, 1), seenTP: make(chan string, 1)}
+	reg.SetIngest(ing, nil, 1)
+	reg.UpsertBlock(registry.BlockDescriptor{Name: "swiss_qr_v1", SupportedMimes: []string{"image/png"}, MaxConcurrency: 1}, &mockBlock{}, nil, 2)
+
+	cfg := config.Default()
+	cfg.AuthTokens = []string{"tok-a"}
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	runner := pipeline.NewRunner(cfg, reg, nil, stg.Dir(), logger)
+	guard := auth.NewGuard(cfg.AuthTokens, cfg.AllowedHosts, cfg.AllowedOrigins)
+	srv := NewServer(cfg, reg, runner, stg, guard, logger)
+	defer srv.Close()
+
+	h := srv.Routes()
+	body, ct := buildMultipartBody(t, "swiss_qr_v1", []byte("png-trace"))
+	req := httptest.NewRequest(http.MethodPost, "/v1/jobs", &body)
+	req.Host = "127.0.0.1:8080"
+	req.Header.Set("Authorization", "Bearer tok-a")
+	req.Header.Set("Content-Type", ct)
+	wantTP := "00-11111111111111111111111111111111-2222222222222222-01"
+	req.Header.Set("traceparent", wantTP)
+	req.Header.Set("X-Request-Id", "async-req-999")
+
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("expected 202, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	select {
+	case got := <-ing.seenReqID:
+		if got != "async-req-999" {
+			t.Fatalf("expected x-request-id async-req-999 in async gRPC, got %q", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async ingest gRPC metadata")
+	}
+	select {
+	case gotTP := <-ing.seenTP:
+		if gotTP != wantTP {
+			t.Fatalf("expected traceparent %q in async gRPC, got %q", wantTP, gotTP)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for async traceparent gRPC metadata")
 	}
 }

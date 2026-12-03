@@ -89,3 +89,46 @@ func TestGuardHostOriginBearerAndTickets(t *testing.T) {
 		t.Fatal("expected expired ticket to fail")
 	}
 }
+
+func TestGuardTraceparentAndRequestID(t *testing.T) {
+	g := NewGuard([]string{"tok"}, []string{"127.0.0.1"}, nil)
+
+	var seenTP, seenID string
+	h := g.Middleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		tc := TraceFromContext(r.Context())
+		seenTP = tc.Traceparent
+		seenID = tc.RequestID
+		w.WriteHeader(http.StatusOK)
+	}))
+
+	// 1. Valid traceparent & valid X-Request-Id preserved
+	req := httptest.NewRequest(http.MethodGet, "/v1/health/live", nil)
+	req.Host = "127.0.0.1"
+	validTP := "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01"
+	req.Header.Set("traceparent", validTP)
+	req.Header.Set("X-Request-Id", "app-req_42.a")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+
+	if seenTP != validTP || rec.Header().Get("traceparent") != validTP {
+		t.Fatalf("expected valid traceparent preserved, got %q", seenTP)
+	}
+	if seenID != "app-req_42.a" || rec.Header().Get("X-Request-Id") != "app-req_42.a" {
+		t.Fatalf("expected valid X-Request-Id preserved, got %q", seenID)
+	}
+
+	// 2. Hostile X-Request-Id (newline / log injection) and invalid traceparent replaced cleanly
+	reqBad := httptest.NewRequest(http.MethodGet, "/v1/health/live", nil)
+	reqBad.Host = "127.0.0.1"
+	reqBad.Header.Set("traceparent", "00-00000000000000000000000000000000-0000000000000000-01")
+	reqBad.Header.Set("X-Request-Id", "bad\nid\rwith spaces")
+	recBad := httptest.NewRecorder()
+	h.ServeHTTP(recBad, reqBad)
+
+	if !traceparentPattern.MatchString(seenTP) {
+		t.Fatalf("expected generated valid W3C traceparent, got %q", seenTP)
+	}
+	if !requestIDPattern.MatchString(seenID) || seenID == "bad\nid\rwith spaces" {
+		t.Fatalf("expected sanitized safe request_id, got %q", seenID)
+	}
+}

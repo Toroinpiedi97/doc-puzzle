@@ -58,6 +58,10 @@ class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
         )
 
     def Extract(self, request: pb.ExtractRequest, context: grpc.ServicerContext) -> pb.ExtractResponse:
+        inv_meta = dict(context.invocation_metadata() or ())
+        req_id = str(inv_meta.get("x-request-id", ""))[:64]
+        traceparent = str(inv_meta.get("traceparent", ""))[:64]
+
         if not context.is_active():
             return pb.ExtractResponse(
                 block_name=self._block.name,
@@ -91,6 +95,9 @@ class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
                 pre_extracted_text=request.pre_extracted_text,
                 hints=dict(request.hints),
                 is_active=context.is_active,
+                time_remaining=context.time_remaining,
+                request_id=req_id,
+                traceparent=traceparent,
             )
             result = self._block.process(ctx)
             return pb.ExtractResponse(
@@ -105,7 +112,12 @@ class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
                 {"type": e.get("type"), "loc": e.get("loc")}
                 for e in exc.errors()
             ]
-            logger.warning("Schema mismatch job=%s details=%s", request.job_id, safe_locs)
+            logger.warning(
+                "Schema mismatch job=%s request_id=%s details=%s",
+                request.job_id,
+                req_id,
+                safe_locs,
+            )
             first_msg = exc.errors()[0]["msg"] if exc.errors() else "Schema non valido"
             return pb.ExtractResponse(
                 block_name=self._block.name,
@@ -118,8 +130,9 @@ class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
 
         except BlockError as exc:
             logger.warning(
-                "Domain error job=%s code=%s retryable=%s",
+                "Domain error job=%s request_id=%s code=%s retryable=%s",
                 request.job_id,
+                req_id,
                 exc.code,
                 exc.retryable,
             )
@@ -134,7 +147,12 @@ class BlockServicer(pb_grpc.ExtractionBlockServiceServicer):
             )
 
         except Exception:
-            logger.exception("Unhandled crash in block=%s job=%s", self._block.name, request.job_id)
+            logger.exception(
+                "Unhandled crash in block=%s job=%s request_id=%s",
+                self._block.name,
+                request.job_id,
+                req_id,
+            )
             return pb.ExtractResponse(
                 block_name=self._block.name,
                 error=pb.DomainError(

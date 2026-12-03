@@ -53,9 +53,67 @@
       ],
       "title": "PartyAddress",
       "type": "object"
+    },
+    "SwicoS1BillingInfo": {
+      "properties": {
+        "customer_ref": {
+          "default": "",
+          "title": "Customer Ref",
+          "type": "string"
+        },
+        "invoice_date": {
+          "default": "",
+          "title": "Invoice Date",
+          "type": "string"
+        },
+        "invoice_number": {
+          "default": "",
+          "title": "Invoice Number",
+          "type": "string"
+        },
+        "payment_conditions": {
+          "default": "",
+          "title": "Payment Conditions",
+          "type": "string"
+        },
+        "raw": {
+          "default": "",
+          "title": "Raw",
+          "type": "string"
+        },
+        "vat_date": {
+          "default": "",
+          "title": "Vat Date",
+          "type": "string"
+        },
+        "vat_details": {
+          "default": "",
+          "title": "Vat Details",
+          "type": "string"
+        },
+        "vat_import_tax": {
+          "default": "",
+          "title": "Vat Import Tax",
+          "type": "string"
+        },
+        "vat_number": {
+          "default": "",
+          "title": "Vat Number",
+          "type": "string"
+        }
+      },
+      "title": "SwicoS1BillingInfo",
+      "type": "object"
     }
   },
   "properties": {
+    "alternative_schemes": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Alternative Schemes",
+      "type": "array"
+    },
     "amount": {
       "anyOf": [
         {
@@ -67,6 +125,18 @@
       ],
       "default": null,
       "title": "Amount"
+    },
+    "billing_info": {
+      "default": "",
+      "title": "Billing Info",
+      "type": "string"
+    },
+    "compliance_warnings": {
+      "items": {
+        "type": "string"
+      },
+      "title": "Compliance Warnings",
+      "type": "array"
     },
     "creditor": {
       "$ref": "#/$defs/PartyAddress"
@@ -90,6 +160,11 @@
       ],
       "default": null
     },
+    "decode_stage": {
+      "default": "",
+      "title": "Decode Stage",
+      "type": "string"
+    },
     "iban": {
       "title": "Iban",
       "type": "string"
@@ -111,6 +186,17 @@
       ],
       "title": "Reference Type",
       "type": "string"
+    },
+    "swico_s1": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/SwicoS1BillingInfo"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
     },
     "unstructured_message": {
       "default": "",
