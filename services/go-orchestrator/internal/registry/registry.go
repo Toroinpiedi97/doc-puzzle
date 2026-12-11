@@ -49,6 +49,7 @@ type WorkerSlot struct {
 	sem       chan struct{}
 	active    atomic.Pointer[ActiveWorker]
 	healthy   atomic.Bool
+	epoch     atomic.Uint64
 }
 
 func (s *WorkerSlot) Active() *ActiveWorker {
@@ -419,11 +420,7 @@ func (r *Registry) UpsertReplicaDetails(desc BlockDescriptor, replicaID int, cli
 	}
 	entry.mu.Unlock()
 
-	prev := slot.active.Load()
-	var nextEpoch uint64 = 1
-	if prev != nil {
-		nextEpoch = prev.Epoch + 1
-	}
+	nextEpoch := slot.epoch.Add(1)
 	slot.active.Store(&ActiveWorker{
 		Client:    client,
 		Conn:      conn,
@@ -480,6 +477,36 @@ func (r *Registry) ClearReplica(name string, replicaID int) {
 	}
 	entry.mu.RUnlock()
 	entry.signalAvailable()
+}
+
+// ClearReplicaIfEpoch atomically detaches the active worker only if its epoch matches,
+// preventing callers from acquiring a slot whose gRPC connection is already closing/closed
+// while never clobbering a freshly swapped replacement worker.
+func (r *Registry) ClearReplicaIfEpoch(name string, replicaID int, epoch uint64) bool {
+	r.mu.RLock()
+	entry := r.blocks[name]
+	r.mu.RUnlock()
+	if entry == nil {
+		return false
+	}
+	cleared := false
+	entry.mu.RLock()
+	for _, s := range entry.slots {
+		if s.ReplicaID == replicaID {
+			if cur := s.active.Load(); cur != nil && cur.Epoch == epoch {
+				if s.active.CompareAndSwap(cur, nil) {
+					s.healthy.Store(false)
+					cleared = true
+				}
+			}
+			break
+		}
+	}
+	entry.mu.RUnlock()
+	if cleared {
+		entry.signalAvailable()
+	}
+	return cleared
 }
 
 func (r *Registry) Get(name string) (*BlockEntry, bool) {

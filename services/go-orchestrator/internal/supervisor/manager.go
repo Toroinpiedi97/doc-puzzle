@@ -241,6 +241,14 @@ func (m *Manager) nextBackoff(key string, uptime time.Duration) time.Duration {
 	return delay
 }
 
+func (m *Manager) resetBackoff(key string) {
+	m.mu.Lock()
+	if st, ok := m.backoffs[key]; ok {
+		st.failures = 0
+	}
+	m.mu.Unlock()
+}
+
 func (m *Manager) nextSocketPath(_ string) string {
 	seq := m.sockSeq.Add(1)
 	return filepath.Join(m.ipcDir, fmt.Sprintf("s%d.sock", seq))
@@ -628,7 +636,7 @@ func (m *Manager) startIngest(ctx context.Context, stagingDir string) error {
 		m.stopProcess(old)
 	}
 
-	go m.watchProcessExit(proc, func() {
+	go m.watchProcessExit(proc, nil, func() {
 		m.handleUnexpectedExit("rust-ingest", proc.epoch, proc.startedAt, func(c context.Context) error {
 			return m.startIngest(c, stagingDir)
 		})
@@ -742,7 +750,8 @@ func (m *Manager) startBlockReplica(ctx context.Context, dirName string, manifes
 	}
 
 	go m.watchProcessExit(proc, func() {
-		m.reg.SetReplicaHealthy(manifest.Name, replicaID, false)
+		m.reg.ClearReplicaIfEpoch(manifest.Name, replicaID, proc.epoch)
+	}, func() {
 		m.handleUnexpectedExit(key, proc.epoch, proc.startedAt, func(c context.Context) error {
 			return m.startBlockReplica(c, dirName, manifest, replicaID, stagingDir)
 		})
@@ -823,7 +832,7 @@ func (m *Manager) RestartBlockReplica(ctx context.Context, name string, replicaI
 		m.metrics.WorkerRestarts.Add(1)
 	}
 	m.logger.Warn("riavvio replica blocco richiesto", "name", name, "replica", replicaID, "epoch", expectedEpoch)
-	m.reg.ClearReplica(name, replicaID)
+	m.reg.ClearReplicaIfEpoch(name, replicaID, expectedEpoch)
 	m.stopProcess(proc)
 	return m.startBlockReplica(ctx, dirName, manifest, replicaID, stagingDir)
 }
@@ -854,6 +863,7 @@ func (m *Manager) RecycleReplicaStartBeforeStop(ctx context.Context, name string
 	if err := m.startBlockReplica(ctx, dirName, manifest, replicaID, stagingDir); err != nil {
 		return err
 	}
+	m.resetBackoff(key)
 	if m.metrics != nil {
 		m.metrics.WorkerRestarts.Add(1)
 	}
@@ -1336,7 +1346,7 @@ func (m *Manager) launchAndHandshake(ctx context.Context, label string, cmd *exe
 	}
 }
 
-func (m *Manager) watchProcessExit(proc *managedProcess, onUnexpected func()) {
+func (m *Manager) watchProcessExit(proc *managedProcess, onDetach func(), onUnexpected func()) {
 	<-proc.waitDone
 	select {
 	case <-proc.stopCh:
@@ -1352,6 +1362,9 @@ func (m *Manager) watchProcessExit(proc *managedProcess, onUnexpected func()) {
 	}
 
 	m.logger.Error("processo figlio terminato inattesamente", "service", proc.key, "err", proc.waitErr)
+	if onDetach != nil {
+		onDetach()
+	}
 	if proc.conn != nil {
 		_ = proc.conn.Close()
 	}
