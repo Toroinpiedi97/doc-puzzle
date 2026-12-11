@@ -9,7 +9,10 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -296,6 +299,12 @@ type selectiveIngest struct{}
 func (s *selectiveIngest) InspectAndPrepare(_ context.Context, req *pb.InspectAndPrepareRequest, _ ...grpc.CallOption) (*pb.InspectAndPrepareResponse, error) {
 	// Read staged file content to fail files containing "BAD"
 	p := strings.TrimPrefix(req.FileUri, "file://")
+	if parsed, err := url.Parse(req.FileUri); err == nil && parsed.Scheme == "file" {
+		p = parsed.Path
+	}
+	if runtime.GOOS == "windows" && len(p) >= 3 && p[0] == '/' && p[2] == ':' {
+		p = filepath.FromSlash(p[1:])
+	}
 	data, _ := os.ReadFile(p)
 	if strings.Contains(string(data), "BAD") {
 		return &pb.InspectAndPrepareResponse{
@@ -376,12 +385,27 @@ func TestGatewayBatchStreamingSSEAndPartialErrors(t *testing.T) {
 func TestGatewayLocalFastPathSecurity(t *testing.T) {
 	allowedDir := t.TempDir()
 	outsideDir := t.TempDir()
-	okFile := allowedDir + "/bill.png"
-	secretFile := outsideDir + "/secret.png"
+	okFile := filepath.Join(allowedDir, "bill.png")
+	secretFile := filepath.Join(outsideDir, "secret.png")
 	_ = os.WriteFile(okFile, []byte("png-ok"), 0o600)
 	_ = os.WriteFile(secretFile, []byte("png-secret"), 0o600)
-	symlinkEscape := allowedDir + "/escape.png"
-	_ = os.Symlink(secretFile, symlinkEscape)
+
+	blockedPaths := []string{secretFile}
+	symlinkEscape := filepath.Join(allowedDir, "escape.png")
+	if err := os.Symlink(secretFile, symlinkEscape); err == nil {
+		blockedPaths = append(blockedPaths, symlinkEscape)
+	}
+
+	mustJSONBody := func(filePath string) *bytes.Reader {
+		b, mErr := json.Marshal(map[string]string{
+			"block_name": "swiss_qr_v1",
+			"file_path":  filePath,
+		})
+		if mErr != nil {
+			t.Fatalf("json.Marshal: %v", mErr)
+		}
+		return bytes.NewReader(b)
+	}
 
 	// 1. Daemon mode must reject /v1/extract/local with 404
 	cfgDaemon := config.Default()
@@ -397,7 +421,7 @@ func TestGatewayLocalFastPathSecurity(t *testing.T) {
 	srvD := NewServer(cfgDaemon, regD, pipeline.NewRunner(cfgDaemon, regD, nil, stgD.Dir(), logger), stgD, auth.NewGuard(cfgDaemon.AuthTokens, cfgDaemon.AllowedHosts, nil), logger)
 	defer srvD.Close()
 
-	reqD := httptest.NewRequest(http.MethodPost, "/v1/extract/local", strings.NewReader(`{"block_name":"swiss_qr_v1","file_path":"`+okFile+`"}`))
+	reqD := httptest.NewRequest(http.MethodPost, "/v1/extract/local", mustJSONBody(okFile))
 	reqD.Host = "127.0.0.1:8080"
 	reqD.Header.Set("Authorization", "Bearer tok-a")
 	recD := httptest.NewRecorder()
@@ -414,8 +438,8 @@ func TestGatewayLocalFastPathSecurity(t *testing.T) {
 	defer srvS.Close()
 	hS := srvS.Routes()
 
-	for _, blocked := range []string{secretFile, symlinkEscape} {
-		reqB := httptest.NewRequest(http.MethodPost, "/v1/extract/local", strings.NewReader(`{"block_name":"swiss_qr_v1","file_path":"`+blocked+`"}`))
+	for _, blocked := range blockedPaths {
+		reqB := httptest.NewRequest(http.MethodPost, "/v1/extract/local", mustJSONBody(blocked))
 		reqB.Host = "127.0.0.1:8080"
 		reqB.Header.Set("Authorization", "Bearer tok-a")
 		recB := httptest.NewRecorder()
@@ -425,7 +449,7 @@ func TestGatewayLocalFastPathSecurity(t *testing.T) {
 		}
 	}
 
-	reqOK := httptest.NewRequest(http.MethodPost, "/v1/extract/local", strings.NewReader(`{"block_name":"swiss_qr_v1","file_path":"`+okFile+`"}`))
+	reqOK := httptest.NewRequest(http.MethodPost, "/v1/extract/local", mustJSONBody(okFile))
 	reqOK.Host = "127.0.0.1:8080"
 	reqOK.Header.Set("Authorization", "Bearer tok-a")
 	recOK := httptest.NewRecorder()
