@@ -191,33 +191,38 @@ func (e *BlockEntry) AcquireSlot(ctx context.Context) (*WorkerSlot, func(), erro
 
 		if n > 0 {
 			start := int(e.nextIdx.Add(1)-1) % n
+			anyHealthy := false
 			for i := 0; i < n; i++ {
 				slot := slots[(start+i)%n]
 				if !slot.healthy.Load() || slot.active.Load() == nil {
 					continue
 				}
+				anyHealthy = true
 				select {
 				case slot.sem <- struct{}{}:
 					return slot, e.makeRelease(slot), nil
 				default:
 				}
 			}
-			for i := 0; i < n; i++ {
-				slot := slots[(start+i)%n]
-				if slot.active.Load() == nil {
-					continue
-				}
-				select {
-				case slot.sem <- struct{}{}:
-					return slot, e.makeRelease(slot), nil
-				default:
+			// Only fall back to non-healthy slots if NO healthy replica exists and active is still non-nil.
+			if !anyHealthy {
+				for i := 0; i < n; i++ {
+					slot := slots[(start+i)%n]
+					if slot.active.Load() == nil {
+						continue
+					}
+					select {
+					case slot.sem <- struct{}{}:
+						return slot, e.makeRelease(slot), nil
+					default:
+					}
 				}
 			}
 		}
 
 		select {
 		case <-e.notifyCh:
-		case <-time.After(15 * time.Millisecond):
+		case <-time.After(10 * time.Millisecond):
 		case <-ctx.Done():
 			return nil, nil, ctx.Err()
 		}
@@ -456,6 +461,25 @@ func (r *Registry) SetReplicaHealthy(name string, replicaID int, healthy bool) {
 	if healthy {
 		entry.signalAvailable()
 	}
+}
+
+func (r *Registry) ClearReplica(name string, replicaID int) {
+	r.mu.RLock()
+	entry := r.blocks[name]
+	r.mu.RUnlock()
+	if entry == nil {
+		return
+	}
+	entry.mu.RLock()
+	for _, s := range entry.slots {
+		if s.ReplicaID == replicaID {
+			s.healthy.Store(false)
+			s.active.Store(nil)
+			break
+		}
+	}
+	entry.mu.RUnlock()
+	entry.signalAvailable()
 }
 
 func (r *Registry) Get(name string) (*BlockEntry, bool) {

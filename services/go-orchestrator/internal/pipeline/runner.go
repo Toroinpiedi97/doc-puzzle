@@ -317,18 +317,10 @@ func (r *Runner) executeUncached(
 		}
 	}
 
-	// Stage 2: Acquire a worker slot from the block's multi-replica pool BEFORE block timeout
-	blockWaitStart := time.Now()
-	slot, releaseSlot, err := blockEntry.AcquireSlot(execCtx)
-	if err != nil {
-		return nil, r.mapContextErr("block_queue", err)
-	}
-	defer releaseSlot()
-	blockWaitDur := time.Since(blockWaitStart)
-	r.metrics.ObserveBlockWait(blockWaitDur)
-
+	// Stage 2: Execute extraction across the block's multi-replica pool with slot failover on crash/recycle
 	extractStart := time.Now()
-	extractResp, err := r.runBlockOnSlot(execCtx, in, slot, inspectResp)
+	extractResp, usedReplicaID, blockWaitDur, err := r.runBlockOnEntry(execCtx, in, blockEntry, inspectResp)
+	r.metrics.ObserveBlockWait(blockWaitDur)
 	if err != nil {
 		return nil, err
 	}
@@ -361,7 +353,7 @@ func (r *Runner) executeUncached(
 		"trace_id", tc.TraceID,
 		"sha256", inspectResp.Sha256,
 		"block", in.BlockName,
-		"replica", slot.ReplicaID,
+		"replica", usedReplicaID,
 		"ingest_ms", msOf(ingestDur),
 		"extract_ms", msOf(extractDur),
 	)
@@ -449,33 +441,44 @@ func (r *Runner) runIngest(ctx context.Context, in JobInput, skipText bool) (*pb
 	return nil, lastErr
 }
 
-func (r *Runner) runBlockOnSlot(
+func (r *Runner) runBlockOnEntry(
 	ctx context.Context,
 	in JobInput,
-	slot *registry.WorkerSlot,
+	blockEntry *registry.BlockEntry,
 	inspectResp *pb.InspectAndPrepareResponse,
-) (*pb.ExtractResponse, error) {
+) (*pb.ExtractResponse, int, time.Duration, error) {
 	blockTimeout := r.cfg.BlockTimeout
 	if blockTimeout <= 0 {
 		blockTimeout = 45 * time.Second
 	}
 
+	var totalWait time.Duration
 	crashedAttempts := 0
-	for attempt := 0; attempt < 2; attempt++ {
+	connClosingAttempts := 0
+	for attempt := 0; attempt < 4; attempt++ {
+		waitStart := time.Now()
+		slot, releaseSlot, err := blockEntry.AcquireSlot(ctx)
+		totalWait += time.Since(waitStart)
+		if err != nil {
+			return nil, 0, totalWait, r.mapContextErr("block_queue", err)
+		}
+
 		worker := slot.Active()
-		if worker == nil {
-			if err := sleepCtx(ctx, 200*time.Millisecond); err != nil {
-				return nil, r.mapContextErr("extract", err)
+		for waitStep := 0; worker == nil && waitStep < 40; waitStep++ {
+			if err := sleepCtx(ctx, 50*time.Millisecond); err != nil {
+				releaseSlot()
+				return nil, slot.ReplicaID, totalWait, r.mapContextErr("extract", err)
 			}
 			worker = slot.Active()
-			if worker == nil {
-				return nil, &PipelineError{
-					Stage:     "extract",
-					Kind:      pb.ErrorKind_ERROR_KIND_TRANSIENT,
-					Code:      "BLOCK_UNAVAILABLE",
-					Message:   "Worker del blocco temporaneamente non disponibile",
-					Retryable: true,
-				}
+		}
+		if worker == nil {
+			releaseSlot()
+			return nil, slot.ReplicaID, totalWait, &PipelineError{
+				Stage:     "extract",
+				Kind:      pb.ErrorKind_ERROR_KIND_TRANSIENT,
+				Code:      "BLOCK_UNAVAILABLE",
+				Message:   "Worker del blocco temporaneamente non disponibile",
+				Retryable: true,
 			}
 		}
 
@@ -490,32 +493,34 @@ func (r *Runner) runBlockOnSlot(
 		})
 		cancel()
 		worker.EndInFlight(rpcErr == nil)
+		replicaID := slot.ReplicaID
+		releaseSlot()
 
 		if rpcErr == nil {
 			if resp.Error != nil {
 				pe := FromDomainError("extract", resp.Error)
-				if !pe.Retryable || attempt == 1 {
-					return nil, pe
+				if !pe.Retryable || attempt >= 1 {
+					return nil, replicaID, totalWait, pe
 				}
 				if err := sleepCtx(ctx, 200*time.Millisecond); err != nil {
-					return nil, r.mapContextErr("extract", err)
+					return nil, replicaID, totalWait, r.mapContextErr("extract", err)
 				}
 				continue
 			}
-			return resp, nil
+			return resp, replicaID, totalWait, nil
 		}
 
 		if ctx.Err() != nil {
-			return nil, r.mapContextErr("extract", ctx.Err())
+			return nil, replicaID, totalWait, r.mapContextErr("extract", ctx.Err())
 		}
 
 		pe := ClassifyGRPCError("extract", rpcErr)
 
 		if IsDeadlineExceeded(rpcErr) {
 			if r.restarter != nil {
-				_ = r.restarter.RestartBlockReplica(ctx, in.BlockName, slot.ReplicaID, worker.Epoch)
+				_ = r.restarter.RestartBlockReplica(ctx, in.BlockName, replicaID, worker.Epoch)
 			}
-			return nil, &PipelineError{
+			return nil, replicaID, totalWait, &PipelineError{
 				Stage:     "extract",
 				Kind:      pb.ErrorKind_ERROR_KIND_TRANSIENT,
 				Code:      "JOB_TIMEOUT",
@@ -525,11 +530,22 @@ func (r *Runner) runBlockOnSlot(
 			}
 		}
 
+		if IsConnClosing(rpcErr) {
+			connClosingAttempts++
+			if connClosingAttempts <= 8 {
+				attempt-- // connection swap is not a job failure
+				if err := sleepCtx(ctx, 60*time.Millisecond); err != nil {
+					return nil, replicaID, totalWait, r.mapContextErr("extract", err)
+				}
+				continue
+			}
+		}
+
 		if IsUnavailable(rpcErr) {
 			crashedAttempts++
 			if crashedAttempts >= 2 {
 				r.quarantine.Mark(in.BlockName, inspectResp.Sha256)
-				return nil, &PipelineError{
+				return nil, replicaID, totalWait, &PipelineError{
 					Stage:     "extract",
 					Kind:      pb.ErrorKind_ERROR_KIND_INVALID_FILE,
 					Code:      "DOCUMENT_QUARANTINED",
@@ -539,23 +555,23 @@ func (r *Runner) runBlockOnSlot(
 				}
 			}
 			if r.restarter != nil {
-				_ = r.restarter.RestartBlockReplica(ctx, in.BlockName, slot.ReplicaID, worker.Epoch)
+				_ = r.restarter.RestartBlockReplica(ctx, in.BlockName, replicaID, worker.Epoch)
 			}
-			if err := sleepCtx(ctx, 250*time.Millisecond); err != nil {
-				return nil, r.mapContextErr("extract", err)
+			if err := sleepCtx(ctx, 150*time.Millisecond); err != nil {
+				return nil, replicaID, totalWait, r.mapContextErr("extract", err)
 			}
 			continue
 		}
 
-		return nil, pe
+		return nil, replicaID, totalWait, pe
 	}
 
-	return nil, &PipelineError{
+	return nil, 0, totalWait, &PipelineError{
 		Stage:     "extract",
-		Kind:      pb.ErrorKind_ERROR_KIND_INTERNAL,
+		Kind:      pb.ErrorKind_ERROR_KIND_TRANSIENT,
 		Code:      "EXTRACT_EXHAUSTED",
 		Message:   "Tentativi di estrazione esauriti",
-		Retryable: false,
+		Retryable: true,
 	}
 }
 

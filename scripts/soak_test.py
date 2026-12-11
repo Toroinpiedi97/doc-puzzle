@@ -50,10 +50,10 @@ def make_qr_bytes(tag: int, out_dir: Path) -> bytes:
 def multipart_body(block_name: str, file_bytes: bytes) -> tuple[bytes, str]:
     boundary = "----DocPuzzleSoakBoundary"
     parts = [
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"block_name\"\r\n\r\n{block_name}\r\n".encode("utf-8"),
-        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"soak.png\"\r\nContent-Type: image/png\r\n\r\n".encode("utf-8"),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"block_name\"\r\n\r\n{block_name}\r\n".encode(),
+        f"--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"soak.png\"\r\nContent-Type: image/png\r\n\r\n".encode(),
         file_bytes,
-        f"\r\n--{boundary}--\r\n".encode("utf-8"),
+        f"\r\n--{boundary}--\r\n".encode(),
     ]
     return b"".join(parts), f"multipart/form-data; boundary={boundary}"
 
@@ -133,74 +133,96 @@ def main() -> int:
             base_url = ready["url"]
             token = ready["token"]
 
-            rss_samples: list[int] = []
-            fd_samples: list[int] = []
+            rss_samples: list[int] = [read_proc_rss_kb(proc.pid)]
+            fd_samples: list[int] = [count_proc_fds(proc.pid)]
             errors: list[str] = []
             completed = 0
+            issued = 0
             lock = threading.Lock()
             t_end = time.monotonic() + (args.duration_minutes * 60.0) if args.duration_minutes > 0 else float("inf")
 
-            def worker_task(idx: int) -> None:
-                nonlocal completed
-                body, ct = bodies[idx % len(bodies)]
-                req = urllib.request.Request(
-                    f"{base_url}/v1/extract",
-                    data=body,
-                    method="POST",
-                    headers={
-                        "Authorization": f"Bearer {token}",
-                        "Content-Type": ct,
-                        "Cache-Control": "no-cache",
-                    },
-                )
-                try:
-                    with urllib.request.urlopen(req, timeout=20.0) as resp:
-                        if resp.status != 200:
-                            with lock:
-                                errors.append(f"job={idx} status={resp.status}")
-                            return
-                        data = json.loads(resp.read())
-                        if data["payload"]["iban"] != "CH4431999123000889012":
-                            with lock:
-                                errors.append(f"job={idx} bad_iban")
-                            return
-                except Exception as exc:
-                    # During forced SIGKILL mid-flight a transient 503/504 could happen once; record all errors
-                    with lock:
-                        errors.append(f"job={idx} exc={exc}")
-                    return
-
+            def next_job_index() -> int | None:
+                nonlocal issued
                 with lock:
-                    completed += 1
-                    cur = completed
-                if args.kill_every > 0 and cur > 0 and cur % args.kill_every == 0:
-                    children = find_children(proc.pid)
-                    for cpid in children:
-                        cmdline = Path(f"/proc/{cpid}/cmdline")
-                        if cmdline.exists() and b"swiss_qr" in cmdline.read_bytes():
-                            child_pids_seen.add(cpid)
-                            os.kill(cpid, signal.SIGKILL)
-                            break
+                    if args.duration_minutes > 0:
+                        if time.monotonic() >= t_end:
+                            return None
+                    elif issued >= args.jobs:
+                        return None
+                    cur_idx = issued
+                    issued += 1
+                    return cur_idx
+
+            def runner_loop() -> None:
+                nonlocal completed
+                while True:
+                    idx = next_job_index()
+                    if idx is None:
+                        return
+                    body, ct = bodies[idx % len(bodies)]
+                    req = urllib.request.Request(
+                        f"{base_url}/v1/extract",
+                        data=body,
+                        method="POST",
+                        headers={
+                            "Authorization": f"Bearer {token}",
+                            "Content-Type": ct,
+                            "Cache-Control": "no-cache",
+                        },
+                    )
+                    try:
+                        with urllib.request.urlopen(req, timeout=20.0) as resp:
+                            if resp.status != 200:
+                                with lock:
+                                    errors.append(f"job={idx} status={resp.status}")
+                                continue
+                            data = json.loads(resp.read())
+                            if data["payload"]["iban"] != "CH4431999123000889012":
+                                with lock:
+                                    errors.append(f"job={idx} bad_iban")
+                                continue
+                    except urllib.error.HTTPError as exc:
+                        err_body = exc.read().decode("utf-8", errors="replace")[:300]
+                        with lock:
+                            errors.append(f"job={idx} http={exc.code} body={err_body}")
+                        continue
+                    except Exception as exc:
+                        # During forced SIGKILL mid-flight a transient 503/504 could happen once; record all errors
+                        with lock:
+                            errors.append(f"job={idx} exc={exc}")
+                        continue
+
+                    with lock:
+                        completed += 1
+                        cur = completed
+                        sample_metrics = (cur % 25 == 0)
+                    if sample_metrics:
+                        rss_val = read_proc_rss_kb(proc.pid)
+                        fd_val = count_proc_fds(proc.pid)
+                        children_now = find_children(proc.pid)
+                        with lock:
+                            rss_samples.append(rss_val)
+                            fd_samples.append(fd_val)
+                            child_pids_seen.update(children_now)
+                    if args.kill_every > 0 and cur > 0 and cur % args.kill_every == 0:
+                        children = find_children(proc.pid)
+                        for cpid in children:
+                            cmdline = Path(f"/proc/{cpid}/cmdline")
+                            if cmdline.exists() and b"swiss_qr" in cmdline.read_bytes():
+                                with lock:
+                                    child_pids_seen.add(cpid)
+                                try:
+                                    os.kill(cpid, signal.SIGKILL)
+                                except ProcessLookupError:
+                                    pass
+                                break
 
             t_start = time.monotonic()
             with ThreadPoolExecutor(max_workers=args.concurrency) as pool:
-                futures = []
-                idx = 0
-                while True:
-                    if args.duration_minutes > 0:
-                        if time.monotonic() >= t_end:
-                            break
-                    elif idx >= args.jobs:
-                        break
-                    futures.append(pool.submit(worker_task, idx))
-                    idx += 1
-                    if idx % 25 == 0:
-                        rss_samples.append(read_proc_rss_kb(proc.pid))
-                        fd_samples.append(count_proc_fds(proc.pid))
-                        for cpid in find_children(proc.pid):
-                            child_pids_seen.add(cpid)
-                for f in futures:
+                loop_futures = [pool.submit(runner_loop) for _ in range(args.concurrency)]
+                for f in loop_futures:
                     f.result()
+            idx = issued
 
             elapsed = time.monotonic() - t_start
             rss_samples.append(read_proc_rss_kb(proc.pid))
@@ -210,7 +232,11 @@ def main() -> int:
             staging_sub = staging_base / "doc-puzzle-staging"
             leftover = list(staging_sub.glob("job-*.bin")) if staging_sub.exists() else []
             assert not leftover, f"Leftover staging files after soak: {leftover}"
-            assert not errors, f"Soak errors encountered ({len(errors)}): {errors[:5]}"
+            if errors:
+                stderr_tail = "\n".join(stderr_path.read_text(encoding="utf-8", errors="replace").splitlines()[-30:])
+                raise AssertionError(
+                    f"Soak errors encountered ({len(errors)}): {errors[:5]}\n--- engine stderr tail ---\n{stderr_tail}"
+                )
 
             print(
                 f"SOAK OK: jobs={completed}/{idx} elapsed={elapsed:.1f}s "

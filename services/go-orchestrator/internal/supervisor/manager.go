@@ -768,6 +768,8 @@ func (m *Manager) drainAndStopProcess(old *managedProcess, oldWorker *registry.A
 	old.stopOnce.Do(func() {
 		close(old.stopCh)
 	})
+	// Grace period so any goroutine that read slot.Active() right before swap can call BeginInFlight().
+	time.Sleep(50 * time.Millisecond)
 	if oldWorker != nil && oldWorker.InFlight() > 0 {
 		maxDrain := m.cfg.BlockTimeout + 5*time.Second
 		if maxDrain <= 5*time.Second {
@@ -821,7 +823,7 @@ func (m *Manager) RestartBlockReplica(ctx context.Context, name string, replicaI
 		m.metrics.WorkerRestarts.Add(1)
 	}
 	m.logger.Warn("riavvio replica blocco richiesto", "name", name, "replica", replicaID, "epoch", expectedEpoch)
-	m.reg.SetReplicaHealthy(name, replicaID, false)
+	m.reg.ClearReplica(name, replicaID)
 	m.stopProcess(proc)
 	return m.startBlockReplica(ctx, dirName, manifest, replicaID, stagingDir)
 }

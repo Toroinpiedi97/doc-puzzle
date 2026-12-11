@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -52,6 +53,17 @@ func ClassifyGRPCError(stage string, err error) *PipelineError {
 		}
 	}
 
+	if st.Code() == codes.Canceled && strings.Contains(st.Message(), "client connection is closing") {
+		return &PipelineError{
+			Stage:     stage,
+			Kind:      pb.ErrorKind_ERROR_KIND_TRANSIENT,
+			Code:      "TRANSPORT_CLOSING",
+			Message:   st.Message(),
+			Retryable: true,
+			Err:       err,
+		}
+	}
+
 	retryable := st.Code() == codes.Unavailable || st.Code() == codes.DeadlineExceeded
 	kind := pb.ErrorKind_ERROR_KIND_INTERNAL
 	if retryable {
@@ -66,6 +78,15 @@ func ClassifyGRPCError(stage string, err error) *PipelineError {
 		Retryable: retryable,
 		Err:       err,
 	}
+}
+
+func IsConnClosing(err error) bool {
+	var pe *PipelineError
+	if errors.As(err, &pe) && pe.Code == "TRANSPORT_CLOSING" {
+		return true
+	}
+	st, ok := status.FromError(err)
+	return ok && st.Code() == codes.Canceled && strings.Contains(st.Message(), "client connection is closing")
 }
 
 func IsRetryable(err error) bool {
