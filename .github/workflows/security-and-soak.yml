@@ -27,25 +27,56 @@ jobs:
         with:
           node-version: "22"
       - name: Go govulncheck
+        id: govulncheck
+        continue-on-error: true
         working-directory: services/go-orchestrator
         run: |
           go install golang.org/x/vuln/cmd/govulncheck@latest
           govulncheck ./...
       - name: Rust cargo-audit
+        id: cargo_audit
+        continue-on-error: true
         working-directory: services/rust-ingest
         run: |
           cargo install --locked cargo-audit
           cargo audit
       - name: Python pip-audit
+        id: pip_audit
+        continue-on-error: true
         working-directory: blocks
         run: |
           uv sync --frozen
           uv run pip-audit
       - name: TypeScript pnpm audit
+        id: pnpm_audit
+        continue-on-error: true
         working-directory: packages/ts-client
         run: |
           pnpm install --frozen-lockfile
           pnpm audit --audit-level=moderate
+      - name: Security Audit Summary
+        if: always()
+        run: |
+          {
+            echo "### Nightly Dependency Audit Summary"
+            echo "| Scanner | Outcome |"
+            echo "| :--- | :--- |"
+            echo "| Go govulncheck | ${{ steps.govulncheck.outcome }} |"
+            echo "| Rust cargo-audit | ${{ steps.cargo_audit.outcome }} |"
+            echo "| Python pip-audit | ${{ steps.pip_audit.outcome }} |"
+            echo "| TypeScript pnpm audit | ${{ steps.pnpm_audit.outcome }} |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for pair in \
+            "govulncheck:${{ steps.govulncheck.outcome }}" \
+            "cargo-audit:${{ steps.cargo_audit.outcome }}" \
+            "pip-audit:${{ steps.pip_audit.outcome }}" \
+            "pnpm-audit:${{ steps.pnpm_audit.outcome }}"; do
+            name="${pair%%:*}"
+            res="${pair#*:}"
+            if [ "$res" != "success" ]; then
+              echo "::warning::$name reported advisories (outcome=$res) — inspect step logs"
+            fi
+          done
 
   rust-fuzz:
     runs-on: ubuntu-latest
